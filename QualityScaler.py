@@ -14,6 +14,7 @@ from threading import Thread, Lock, Event
 from queue     import Empty, Full, Queue
 from itertools import repeat
 from quality_scaler_runtime import BackgroundJobs, FileLRU, atomic_destination
+import quality_scaler_workflows as workflow_engine
 from multiprocessing import ( 
     Process        as multiprocessing_Process,
     Queue          as multiprocessing_Queue,
@@ -32,6 +33,7 @@ from json import (
 from os import (
     sep      as os_separator,
     devnull  as os_devnull,
+    environ  as os_environ,
     getpid   as os_getpid,
     makedirs as os_makedirs,
     listdir  as os_listdir,
@@ -115,6 +117,7 @@ from cv2 import (
     CAP_PROP_FRAME_HEIGHT,
     CAP_PROP_FRAME_WIDTH,
     COLOR_BGR2RGB,
+    COLOR_RGB2BGR,
     COLOR_GRAY2RGB,
     COLOR_BGR2RGBA,
     COLOR_RGB2GRAY,
@@ -152,39 +155,73 @@ from numpy import (
     max         as numpy_max, 
     ndarray     as numpy_ndarray,
     pad         as numpy_pad,
+    float16,
     float32,
     uint8
 )
 
-# GUI imports
-from tkinter import StringVar
-from tkinter import DISABLED
-from customtkinter import (
-    CTk,
-    CTkFrame,
-    CTkButton,
-    CTkEntry,
-    CTkFont,
-    CTkImage,
-    CTkLabel,
-    CTkOptionMenu,
-    CTkProgressBar,
-    CTkScrollableFrame,
-    CTkTextbox,
-    CTkToplevel,
-    CTkCanvas,
-    filedialog,
-    set_appearance_mode,
-    set_default_color_theme,
-    set_widget_scaling,
-    set_window_scaling
-)
+# GUI imports (optional so headless Linux GPU VPS without python3-tk can run CLI)
+try:
+    from tkinter import StringVar
+    from tkinter import DISABLED
+    from customtkinter import (
+        CTk,
+        CTkFrame,
+        CTkButton,
+        CTkEntry,
+        CTkFont,
+        CTkImage,
+        CTkLabel,
+        CTkOptionMenu,
+        CTkProgressBar,
+        CTkScrollableFrame,
+        CTkTextbox,
+        CTkToplevel,
+        CTkCanvas,
+        filedialog,
+        set_appearance_mode,
+        set_default_color_theme,
+        set_widget_scaling,
+        set_window_scaling
+    )
+    GUI_AVAILABLE = True
+except ImportError:
+    GUI_AVAILABLE = False
+    DISABLED = "disabled"
+
+    class _HeadlessStub:
+        def __init__(self, *args, **kwargs):
+            pass
+
+    StringVar = _HeadlessStub
+    CTk = _HeadlessStub
+    CTkFrame = _HeadlessStub
+    CTkButton = _HeadlessStub
+    CTkEntry = _HeadlessStub
+    CTkFont = _HeadlessStub
+    CTkImage = _HeadlessStub
+    CTkLabel = _HeadlessStub
+    CTkOptionMenu = _HeadlessStub
+    CTkProgressBar = _HeadlessStub
+    CTkScrollableFrame = _HeadlessStub
+    CTkTextbox = _HeadlessStub
+    CTkToplevel = _HeadlessStub
+    CTkCanvas = _HeadlessStub
+    filedialog = None
+
+    def set_appearance_mode(*_args, **_kwargs): pass
+    def set_default_color_theme(*_args, **_kwargs): pass
+    def set_widget_scaling(*_args, **_kwargs): pass
+    def set_window_scaling(*_args, **_kwargs): pass
 
 if sys.stdout is None: sys.stdout = open(os_devnull, "w", encoding="utf-8", errors="replace")
 else:                  sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 if sys.stderr is None: sys.stderr = open(os_devnull, "w", encoding="utf-8", errors="replace")
 else:                  sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
+if os_environ.get("QS_JSON_MODE") == "1":
+    sys.stdout = sys.stderr
 
 def find_by_relative_path(relative_path: str) -> str:
     base_path = getattr(sys, '_MEIPASS', os_path_dirname(os_path_abspath(__file__)))
@@ -227,17 +264,12 @@ UI_BORDER_COLOR  = CARD_BORDER_COLOR     # subtle border instead of #404040
 UI_CORNER_RADIUS = 6                     # rounded corners like the cards
 
 
-VRAM_model_usage = {
-    'LVAx2':           2,
-    'RealESR_Gx4':     2.5,
-    'RealESR_Ax4':     2.5,
-    'BSRGANx2':        0.8,
-    'BSRGANx4':        0.75,
-    'RealESRGANx4':    0.75,
-    'MSharpx4':        1.5,
-    'IRCNN_Mx1':       4,
-    'IRCNN_Lx1':       4,
-}
+AI_ONNX_DIR       = find_by_relative_path("AI-onnx")
+DISCOVERED_MODELS = workflow_engine.discover_onnx_models(AI_ONNX_DIR)
+
+VRAM_model_usage = dict(workflow_engine.ORIGINAL_VRAM_MODEL_USAGE)
+for _model_id, _model_spec in DISCOVERED_MODELS.items():
+    VRAM_model_usage.setdefault(_model_id, _model_spec.vram_usage)
 
 MENU_LIST_SEPARATOR = [ "----" ]
 LVA_models        = [ "LVAx2"                      ] 
@@ -247,14 +279,12 @@ RealESRGAN_models = [ "RealESRGANx4"               ]
 MSharp_models     = [ "MSharpx4"                   ]
 IRCNN_models      = [ "IRCNN_Mx1",   "IRCNN_Lx1"   ]
 
-AI_models_list = ( 
-    LVA_models          + MENU_LIST_SEPARATOR +
-    RealESR_models      + MENU_LIST_SEPARATOR + 
-    BSRGAN_models       + MENU_LIST_SEPARATOR +
-    RealESRGAN_models   + MENU_LIST_SEPARATOR +
-    MSharp_models       + MENU_LIST_SEPARATOR +
-    IRCNN_models
-)
+AI_models_list = workflow_engine.build_model_menu_list(DISCOVERED_MODELS, MENU_LIST_SEPARATOR[0])
+stage2_models_list   = [ "OFF" ] + AI_models_list
+workflow_preset_list = workflow_engine.workflow_labels()
+pre_clean_list       = list(workflow_engine.PRE_CLEAN_OPTIONS)
+audio_mode_list      = list(workflow_engine.AUDIO_MODE_OPTIONS)
+encode_quality_list  = list(workflow_engine.ENCODE_QUALITY_OPTIONS)
 
 zoom_option_list       = [ "50%", "75%", "100%", "125%", "150%", "175%" ]
 AI_multithreading_list = [ "OFF", "2 threads", "4 threads", "6 threads", "8 threads"]
@@ -381,21 +411,31 @@ class RealtimeLogWriter:
         return getattr(self.terminal_stream, name)
 
 def configure_realtime_logging(log_queue) -> None:
+    stdout_target = sys.stderr if os_environ.get("QS_JSON_MODE") == "1" else sys.stdout
     if not isinstance(sys.stdout, RealtimeLogWriter):
-        sys.stdout = RealtimeLogWriter(sys.stdout, log_queue)
+        sys.stdout = RealtimeLogWriter(stdout_target, log_queue)
+    elif os_environ.get("QS_JSON_MODE") == "1":
+        sys.stdout.terminal_stream = sys.stderr
     if not isinstance(sys.stderr, RealtimeLogWriter):
         sys.stderr = RealtimeLogWriter(sys.stderr, log_queue)
 @dataclass
 class UserPreferences:
     app_zoom:             str = "100%"
+    workflow:             str = "Custom"
     ai_model:             str = AI_models_list[0]
+    stage2_model:         str = "OFF"
     ai_multithreading:    str = AI_multithreading_list[0]
     concurrency:          str = concurrency_list[0]
     gpu:                  str = gpus_list[0]
-    keep_frames:          bool = True
+    keep_frames:          bool = False
     deinterlace:          str = deinterlace_list[0]
+    pre_clean:            str = pre_clean_list[0]
+    preserve_sar_pixels:  bool = False
+    encode_quality:       str = "standard"
+    audio_mode:           str = "copy"
+    color_bt709:          bool = False
     target_resolution:    str = resolution_size_list[0]
-    target_ratio:        str = target_ratio_list[0]
+    target_ratio:         str = target_ratio_list[0]
     image_extension:      str = image_extension_list[0]
     video_extension:      str = video_extension_list[0]
     video_codec:          str = video_codec_list[0]
@@ -427,6 +467,14 @@ class ProcessingConfig:
     selected_video_extension:   str
     selected_video_codec:       str
     selected_concurrency:       int = 1
+    selected_workflow:          str = "Custom"
+    selected_stage2_model:      str = "OFF"
+    selected_pre_clean:         str = "OFF"
+    preserve_sar_pixels:        bool = False
+    encode_quality:             str = "standard"
+    audio_mode:                 str = "copy"
+    color_bt709:                bool = False
+    vram_gb:                    int = 4
 
 
 @dataclass
@@ -439,6 +487,16 @@ class AppState:
     selected_output_resize_factor: Optional[StringVar] = None
     selected_VRAM_limiter:         Optional[StringVar] = None
     selected_video_codec:          Optional[StringVar] = None
+    selected_workflow_var:         Optional[StringVar] = None
+    selected_ai_model_var:         Optional[StringVar] = None
+    selected_stage2_var:           Optional[StringVar] = None
+    selected_sharpening_var:       Optional[StringVar] = None
+    selected_deinterlace_var:      Optional[StringVar] = None
+    selected_pre_clean_var:        Optional[StringVar] = None
+    selected_target_res_var:       Optional[StringVar] = None
+    selected_target_ratio_var:     Optional[StringVar] = None
+    selected_keep_frames_var:      Optional[StringVar] = None
+    testing_workflow:              bool = False
     file_widget:                   Optional["FileWidget"] = None
     process_upscale_orchestrator:  Optional[Any] = None
     process_status_q:              Optional[multiprocessing_Queue] = None
@@ -468,23 +526,24 @@ app_state: Optional[AppState] = None
 
 
 # Vertical position (rely) of each row in the right-hand options panel
-ROW_STEP   = 0.0825                  # gap between consecutive option rows
-ROW_HEADER = 0.05                    # app title / zoom / links
-_ROW_FIRST = 0.125                   # first option row (AI model)
+ROW_STEP   = 0.075                   # gap between consecutive option rows
+ROW_HEADER = 0.048                   # app title / zoom / links
+_ROW_FIRST = 0.118                   # first option row (Workflow)
 
 def _row(index: int) -> float: return _ROW_FIRST + index * ROW_STEP
 
-ROW_AI_MODEL          = _row(0)
-ROW_AI_SHARPENING     = _row(1)
-ROW_AI_MULTITHREADING = _row(2)
-ROW_RESOLUTION        = _row(3)
-ROW_GPU               = _row(4)
-ROW_OUTPUT_FORMAT     = _row(5)
-ROW_CODEC             = _row(6)
-ROW_DEINTERLACE       = _row(7)
-ROW_TARGET_RESOLUTION = _row(8)
-ROW_OUTPUT_PATH       = _row(9)
-ROW_ACTIONS           = _row(10)
+ROW_WORKFLOW          = _row(0)
+ROW_AI_MODEL          = _row(1)
+ROW_AI_SHARPENING     = _row(2)
+ROW_AI_MULTITHREADING = _row(3)
+ROW_RESOLUTION        = _row(4)
+ROW_GPU               = _row(5)
+ROW_OUTPUT_FORMAT     = _row(6)
+ROW_CODEC             = _row(7)
+ROW_DEINTERLACE       = _row(8)
+ROW_TARGET_RESOLUTION = _row(9)
+ROW_OUTPUT_PATH       = _row(10)
+ROW_ACTIONS           = _row(11)
 
 # Design width of the fixed-size window. Column slots are fractions of it, so a
 # label that needs more room than its slot can be measured in the same units.
@@ -760,13 +819,14 @@ def build_AI_provider_options(provider: str, selected_gpu: str) -> dict:
 
 # AI -------------------
 
+MOD_PAD_ALIGNMENT = 16
+
+def resolve_ai_model_path(model_name: str) -> str:
+    return workflow_engine.resolve_model_path(model_name, AI_ONNX_DIR)
+
 def get_model_upscale_factor(selected_AI_model: str) -> int:
-    # Upscale factor encoded in the model name (e.g. "BSRGANx4" -> 4).
-    if   "x1" in selected_AI_model: return 1
-    elif "x2" in selected_AI_model: return 2
-    elif "x3" in selected_AI_model: return 3
-    elif "x4" in selected_AI_model: return 4
-    else:                           return 1
+    # Upscale factor encoded in the model name or '+'-joined multi-stage chain.
+    return workflow_engine.chain_upscale_factor(selected_AI_model, DISCOVERED_MODELS)
 
 class AI_upscale:
 
@@ -778,6 +838,7 @@ class AI_upscale:
             selected_gpu:        str, 
             input_resize_factor: float,
             tiles_resolution:    int,
+            vram_gb:             Optional[int] = None,
         ):
         
         # Passed variables
@@ -785,15 +846,23 @@ class AI_upscale:
         self.selected_gpu        = selected_gpu
         self.input_resize_factor = input_resize_factor
         self.tiles_resolution    = tiles_resolution
+        self.vram_gb             = vram_gb
+
+        # Multi-stage chain support ("Stage1+Stage2+...")
+        self.stage_models = workflow_engine.parse_model_chain(self.selected_AI_model)
+        if not self.stage_models:
+            self.stage_models = (self.selected_AI_model,)
+        self._stage_engines: list["AI_upscale"] = []
 
         # Calculated variables
-        self.selected_AI_model_path = find_by_relative_path(f"AI-onnx{os_separator}{self.selected_AI_model}_fp16.onnx")
+        self.selected_AI_model_path = resolve_ai_model_path(self.stage_models[0])
         self.upscale_factor         = get_model_upscale_factor(self.selected_AI_model)
 
         # Variable assigned later 
         self.inferenceSession = None
         self.input_name       = None
         self.onnx_input       = None
+        self.input_is_fp16    = False
 
     def _load_inferenceSession(self) -> onnxruntime_InferenceSession:
 
@@ -804,7 +873,7 @@ class AI_upscale:
 
         sess_options                          = onnxruntime_SessionOptions()
         sess_options.enable_profiling         = False
-        sess_options.intra_op_num_threads     = 1
+        sess_options.intra_op_num_threads     = 0 if providers == ["CPUExecutionProvider"] else 1
         sess_options.graph_optimization_level = onnxruntime_GraphOptimizationLevel.ORT_ENABLE_ALL
 
         inference_session = onnxruntime_InferenceSession(
@@ -828,6 +897,8 @@ class AI_upscale:
         return target_height, target_width
 
     def resize_with_input_factor(self, image: numpy_ndarray) -> numpy_ndarray:
+        if abs(self.input_resize_factor - 1.0) < 1e-6:
+            return image
         return resize_with_factor(image, self.input_resize_factor, INTER_AREA)
 
 
@@ -864,12 +935,13 @@ class AI_upscale:
     def preprocess_image(self, image: numpy_ndarray) -> numpy_ndarray:
         image = numpy_ascontiguousarray(numpy_transpose(image, (2, 0, 1)))
         image = numpy_expand_dims(image, axis=0)
-
         return image
 
     def onnxruntime_inference(self, image: numpy_ndarray) -> numpy_ndarray:
-        self.onnx_input[self.input_name] = image
-        return self.inferenceSession.run(None, self.onnx_input)[0]
+        tensor = image.astype(float16, copy=False) if self.input_is_fp16 else image.astype(float32, copy=False)
+        self.onnx_input[self.input_name] = tensor
+        output = self.inferenceSession.run(None, self.onnx_input)[0]
+        return output.astype(float32, copy=False) if output.dtype != float32 else output
 
     def postprocess_output(self, onnx_output: numpy_ndarray) -> numpy_ndarray:
         onnx_output = numpy_squeeze(onnx_output, axis=0)
@@ -878,7 +950,24 @@ class AI_upscale:
 
         return onnx_output
 
-    def de_normalize_image(self, onnx_output: numpy_ndarray, max_range: int) -> numpy_ndarray:    
+    def _run_padded_inference(self, rgb_float: numpy_ndarray) -> numpy_ndarray:
+        # Reflect-pad height/width to a multiple of MOD_PAD_ALIGNMENT so U-Net /
+        # RealPLKSR / PixelUnshuffle models handle arbitrary frame sizes cleanly.
+        orig_h, orig_w = rgb_float.shape[0], rgb_float.shape[1]
+        pad_h = (MOD_PAD_ALIGNMENT - (orig_h % MOD_PAD_ALIGNMENT)) % MOD_PAD_ALIGNMENT
+        pad_w = (MOD_PAD_ALIGNMENT - (orig_w % MOD_PAD_ALIGNMENT)) % MOD_PAD_ALIGNMENT
+        if pad_h or pad_w:
+            rgb_input = numpy_pad(rgb_float, ((0, pad_h), (0, pad_w), (0, 0)), mode="reflect")
+        else:
+            rgb_input = rgb_float
+        tensor = self.preprocess_image(rgb_input)
+        onnx_output = self.onnxruntime_inference(tensor)
+        out_img = self.postprocess_output(onnx_output)
+        if pad_h or pad_w:
+            out_img = out_img[: orig_h * self.upscale_factor, : orig_w * self.upscale_factor]
+        return out_img
+
+    def de_normalize_image(self, onnx_output: numpy_ndarray, max_range: float) -> numpy_ndarray:    
         onnx_output *= max_range
         return onnx_output.astype(uint8) if max_range == 255 else onnx_output.astype(float32)
 
@@ -892,10 +981,11 @@ class AI_upscale:
 
         match image_mode:
             case "RGB":
-                image = self.preprocess_image(image)
-                onnx_output  = self.onnxruntime_inference(image)
-                onnx_output  = self.postprocess_output(onnx_output)
-                output_image = self.de_normalize_image(onnx_output, norm_range)
+                # OpenCV arrays are BGR; OpenModelDB / PyTorch ONNX models expect RGB.
+                rgb = opencv_cvtColor(image, COLOR_BGR2RGB)
+                onnx_output  = self._run_padded_inference(rgb)
+                bgr_output   = opencv_cvtColor(onnx_output, COLOR_RGB2BGR)
+                output_image = self.de_normalize_image(bgr_output, norm_range)
 
                 return output_image
             
@@ -908,17 +998,13 @@ class AI_upscale:
                 alpha = alpha.astype(float32)
 
                 # Image
-                image = self.preprocess_image(image)
-                onnx_output_image = self.onnxruntime_inference(image)
-                onnx_output_image = self.postprocess_output(onnx_output_image)
+                onnx_output_image = self._run_padded_inference(image)
                 onnx_output_image = opencv_cvtColor(onnx_output_image, COLOR_BGR2RGBA)
 
                 # Alpha
                 alpha = numpy_expand_dims(alpha, axis=-1)
                 alpha = numpy_repeat(alpha, 3, axis=-1)
-                alpha = self.preprocess_image(alpha)
-                onnx_output_alpha = self.onnxruntime_inference(alpha)
-                onnx_output_alpha = self.postprocess_output(onnx_output_alpha)
+                onnx_output_alpha = self._run_padded_inference(alpha)
                 onnx_output_alpha = opencv_cvtColor(onnx_output_alpha, COLOR_RGB2GRAY)
 
                 # Fusion Image + Alpha
@@ -929,10 +1015,7 @@ class AI_upscale:
             
             case "Grayscale":
                 image = opencv_cvtColor(image, COLOR_GRAY2RGB)
-                
-                image = self.preprocess_image(image)
-                onnx_output  = self.onnxruntime_inference(image)
-                onnx_output  = self.postprocess_output(onnx_output)
+                onnx_output  = self._run_padded_inference(image)
                 output_image = opencv_cvtColor(onnx_output, COLOR_RGB2GRAY)
                 output_image = self.de_normalize_image(output_image, norm_range)
 
@@ -1018,10 +1101,38 @@ class AI_upscale:
 
     # PUBLIC FUNCTION
 
+    def _ensure_stage_engines(self) -> None:
+        if self._stage_engines:
+            return
+        for stage_model in self.stage_models:
+            if self.vram_gb is not None and self.vram_gb > 0:
+                mult = VRAM_model_usage.get(stage_model, 1.5)
+                stage_tiles = max(256, int(mult * self.vram_gb * 100))
+            else:
+                stage_tiles = self.tiles_resolution
+            self._stage_engines.append(
+                AI_upscale(
+                    selected_AI_model   = stage_model,
+                    selected_gpu        = self.selected_gpu,
+                    input_resize_factor = 1.0,
+                    tiles_resolution    = stage_tiles,
+                    vram_gb             = self.vram_gb,
+                )
+            )
+
     def AI_orchestration(self, image: numpy_ndarray) -> numpy_ndarray:
+        if len(self.stage_models) > 1:
+            self._ensure_stage_engines()
+            current = self.resize_with_input_factor(image)
+            for stage_engine in self._stage_engines:
+                current = stage_engine.AI_orchestration(current)
+            return current
+
         if self.inferenceSession is None:
             self.inferenceSession = self._load_inferenceSession()
-            self.input_name       = self.inferenceSession.get_inputs()[0].name
+            first_input           = self.inferenceSession.get_inputs()[0]
+            self.input_name       = first_input.name
+            self.input_is_fp16    = "float16" in (first_input.type or "")
             self.onnx_input       = { self.input_name: None }
             
         resized_image = self.resize_with_input_factor(image)
@@ -1041,10 +1152,13 @@ def _build_name_suffix(
         selected_AI_model:          str,
         selected_sharpening_amount: float,
         selected_target_ratio:      str = "Auto",
+        selected_workflow:          str = "Custom",
         ) -> str:
 
-    # ":" is replaced with "." so the suffix stays a valid Windows path component
-    suffix  = f"_{selected_AI_model}"
+    # ":" is replaced with "." so the suffix stays a valid Windows path component.
+    # Multi-stage chains use a concise tag to avoid hitting Windows MAX_PATH.
+    tag = workflow_engine.build_short_chain_tag(selected_AI_model, selected_workflow)
+    suffix = f"_{tag}"
     if selected_target_ratio != "Auto": suffix += f"_Ratio-{selected_target_ratio.replace(':', '.')}"
 
     match selected_sharpening_amount:
@@ -1076,13 +1190,14 @@ def build_upscaled_frame_path(
         raw_frame_path:         str,
         upscaled_frames_folder: str,
         selected_AI_model:      str,
-        selected_sharpening_amount: float
+        selected_sharpening_amount: float,
+        selected_workflow:      str = "Custom",
         ) -> str:
 
     frame_name, _ = os_path_splitext(os_path_basename(raw_frame_path))
     return os_path_join(
         upscaled_frames_folder,
-        f"{frame_name}{_build_name_suffix(selected_AI_model, selected_sharpening_amount)}.jpg"
+        f"{frame_name}{_build_name_suffix(selected_AI_model, selected_sharpening_amount, selected_workflow=selected_workflow)}.jpg"
     )
 
 class VideoUpscaleTask:
@@ -1103,6 +1218,13 @@ class VideoUpscaleTask:
             selected_deinterlace:       str,
             selected_target_ratio:      str = "Auto",
             source_root:                Optional[str] = None,
+            selected_workflow:          str = "Custom",
+            selected_pre_clean:         str = "OFF",
+            preserve_sar_pixels:        bool = False,
+            encode_quality:             str = "standard",
+            audio_mode:                 str = "copy",
+            color_bt709:                bool = False,
+            vram_gb:                    int = 4,
             ) -> None:
         # Passed variables
         self.video_path                 = video_path
@@ -1119,6 +1241,13 @@ class VideoUpscaleTask:
         self.source_root                = source_root
         self.selected_deinterlace       = selected_deinterlace
         self.selected_target_ratio      = selected_target_ratio
+        self.selected_workflow          = selected_workflow
+        self.selected_pre_clean         = selected_pre_clean
+        self.preserve_sar_pixels        = preserve_sar_pixels
+        self.encode_quality             = encode_quality
+        self.audio_mode                 = audio_mode
+        self.color_bt709                = color_bt709
+        self.vram_gb                    = vram_gb
 
         # Calculated variables
 
@@ -1135,9 +1264,11 @@ class VideoUpscaleTask:
             selected_deinterlace       = self.selected_deinterlace,
             selected_target_ratio      = self.selected_target_ratio,
             source_root                = self.source_root,
+            selected_workflow          = self.selected_workflow,
         )
         self.raw_frames_directory      = os_path_join(self.target_directory, "Raw")
         self.upscaled_frames_directory = os_path_join(self.target_directory, "Upscale")
+        self.chunks_directory          = os_path_join(self.target_directory, "chunks")
 
         # 2. Video output path
         self.video_output_path = self._prepare_output_video_filename(
@@ -1149,6 +1280,7 @@ class VideoUpscaleTask:
             selected_deinterlace       = self.selected_deinterlace,
             selected_target_ratio      = self.selected_target_ratio,
             source_root                = self.source_root,
+            selected_workflow          = self.selected_workflow,
         )
 
         # 3. FFMPEG encoding infos
@@ -1266,7 +1398,8 @@ class VideoUpscaleTask:
             selected_sharpening_amount: float,
             selected_deinterlace:       str,
             selected_target_ratio:      str = "Auto",
-            source_root:                Optional[str] = None
+            source_root:                Optional[str] = None,
+            selected_workflow:          str = "Custom",
             ) -> str:
 
         # The output filename is the work directory name plus the chosen video extension.
@@ -1278,6 +1411,7 @@ class VideoUpscaleTask:
             selected_deinterlace       = selected_deinterlace,
             selected_target_ratio      = selected_target_ratio,
             source_root                = source_root,
+            selected_workflow          = selected_workflow,
         )
         output_path += selected_video_extension
 
@@ -1290,7 +1424,8 @@ class VideoUpscaleTask:
             selected_sharpening_amount: float,
             selected_deinterlace:       str,
             selected_target_ratio:      str = "Auto",
-            source_root:                Optional[str] = None
+            source_root:                Optional[str] = None,
+            selected_workflow:          str = "Custom",
             ) -> str:
         
         output_path  = _build_output_path_base(video_path, selected_output_path, source_root)
@@ -1298,6 +1433,7 @@ class VideoUpscaleTask:
             selected_AI_model          = selected_AI_model,
             selected_sharpening_amount = selected_sharpening_amount,
             selected_target_ratio      = selected_target_ratio,
+            selected_workflow          = selected_workflow,
         )
         output_path += f"_{selected_deinterlace}" if selected_deinterlace != "OFF" else ""
 
@@ -1315,6 +1451,7 @@ class VideoUpscaleTask:
             self.upscaled_frames_directory,
             selected_AI_model,
             selected_sharpening_amount,
+            selected_workflow = self.selected_workflow,
         )
 
     def _prepare_upscaled_frame_path_list(
@@ -1427,6 +1564,7 @@ def prepare_output_image_filename(
         selected_sharpening_amount: float,
         source_root:                Optional[str] = None,
         selected_target_ratio:      str = "Auto",
+        selected_workflow:          str = "Custom",
         ) -> str:
         
     output_path  = _build_output_path_base(image_path, selected_output_path, source_root)
@@ -1434,6 +1572,7 @@ def prepare_output_image_filename(
         selected_AI_model          = selected_AI_model,
         selected_sharpening_amount = selected_sharpening_amount,
         selected_target_ratio      = selected_target_ratio,
+        selected_workflow          = selected_workflow,
     )
     output_path += selected_image_extension
 
@@ -1518,10 +1657,60 @@ def sanitize_fps(frame_rate: float) -> float:
     return frame_rate if frame_rate and frame_rate > 0 else 30.0
 
 def get_video_fps(video_path: str) -> float:
+    # Prefer ffprobe rational avg_frame_rate so MPEG-2 VOB/IVTC streams stay A/V synced.
+    if os_path_exists(video_path) and platform_services.binary_available(FFPROBE_EXE_PATH):
+        try:
+            probe_process = subprocess_Popen(
+                [FFPROBE_EXE_PATH, "-v", "error", "-select_streams", "v:0",
+                 "-show_entries", "stream=avg_frame_rate,r_frame_rate",
+                 "-of", "csv=p=0", video_path],
+                stdout      = subprocess_PIPE,
+                stderr      = subprocess_DEVNULL,
+                startupinfo = get_subprocess_startupinfo(),
+            )
+            probe_output, _ = communicate_with_cleanup(probe_process, 15)
+            line = probe_output.decode("utf-8", errors="ignore").strip().splitlines()
+            if line:
+                for token in line[0].split(","):
+                    parsed = workflow_engine.parse_rational_fps(token.strip())
+                    if parsed > 0:
+                        return parsed
+        except Exception:
+            pass
     video_capture = opencv_VideoCapture(video_path)
     frame_rate    = sanitize_fps(video_capture.get(CAP_PROP_FPS))
     video_capture.release()
     return frame_rate
+
+# Pre-cleaning filters (optional MPEG-2 deblock / temporal denoise before AI)
+PRE_CLEAN_FILTERS = {
+    "OFF":        "",
+    "MPEG Light": "deblock=filter=weak:block=4",
+    "MPEG Cel":   "deblock=filter=weak:block=4,atadenoise=0a=0.02:0b=0.04:1a=0.03:1b=0.06:2a=0.03:2b=0.06",
+}
+
+def get_pre_clean_filter(selected_pre_clean: str) -> str:
+    if not selected_pre_clean or selected_pre_clean == "OFF":
+        return ""
+    has_deblock = platform_services.ffmpeg_has_filter(FFMPEG_EXE_PATH, "deblock")
+    has_ata     = platform_services.ffmpeg_has_filter(FFMPEG_EXE_PATH, "atadenoise")
+    has_hqdn3d  = platform_services.ffmpeg_has_filter(FFMPEG_EXE_PATH, "hqdn3d")
+    parts = []
+    if selected_pre_clean == "MPEG Light":
+        if has_deblock:
+            parts.append("deblock=filter=weak:block=4")
+        elif has_hqdn3d:
+            parts.append("hqdn3d=1.0:1.0:2.0:2.0")
+    elif selected_pre_clean == "MPEG Cel":
+        if has_deblock:
+            parts.append("deblock=filter=weak:block=4")
+        if has_ata:
+            parts.append("atadenoise=0a=0.02:0b=0.04:1a=0.03:1b=0.06:2a=0.03:2b=0.06")
+        elif has_hqdn3d:
+            parts.append("hqdn3d=1.5:1.5:3.0:3.0")
+    return ",".join(parts)
+
+CHUNK_SIZE_FRAMES = 1500
 
 # De-interlacing ----------------------
 
@@ -1713,10 +1902,19 @@ def get_video_sample_aspect_ratio(video_path: str) -> float:
         print(f"[Resolution] ffprobe SAR check failed: {e}")
     return 1.0
 
-def get_square_pixel_dimensions(width: int, height: int, sample_aspect_ratio: float) -> tuple[int, int]:
+def get_square_pixel_dimensions(
+        width:               int,
+        height:              int,
+        sample_aspect_ratio: float,
+        preserve_sar_pixels: bool = False,
+        ) -> tuple[int, int]:
     # Convert storage dimensions to square-pixel (display) dimensions.
-    # Video encoders require even sizes.
+    # Video encoders require even sizes. When preserve_sar_pixels=True, scale UP
+    # the shorter side so low-res SD sources (e.g. 352x240 -> 352x264) keep every
+    # horizontal pixel before AI restoration.
     if sample_aspect_ratio <= 0 or abs(sample_aspect_ratio - 1.0) < 0.01: return width, height
+    if preserve_sar_pixels:
+        return workflow_engine.calc_preserved_sar_dims(width, height, (width * sample_aspect_ratio) / max(1, height))
     display_width = round(width * sample_aspect_ratio)
     if display_width % 2 != 0: display_width += 1
     return display_width, height
@@ -1740,15 +1938,20 @@ def get_target_ratio_dimensions(
         height:                int,
         selected_target_ratio: str,
         sample_aspect_ratio:   float = 1.0,
+        preserve_sar_pixels:   bool = False,
         ) -> tuple[int, int]:
     # Frame dimensions the pipeline must produce for the chosen Target ratio:
     #  - "Auto":     SAR-corrected display dimensions (default behaviour)
     #  - "Original": stored dimensions as-is, ignoring any SAR flag (for files
     #                whose SAR metadata is wrong)
     #  - "1:1" etc.: forced ratio, matched to the orientation - landscape keeps
-    #                the height, portrait keeps the width
+    #                the height, portrait keeps the width (unless preserve_sar_pixels=True,
+    #                which scales UP the smaller dimension instead of discarding pixels)
     if selected_target_ratio in TARGET_RATIOS:
         ratio = TARGET_RATIOS[selected_target_ratio]
+        if preserve_sar_pixels:
+            target_dar = ratio if width >= height else (1.0 / ratio)
+            return workflow_engine.calc_preserved_sar_dims(width, height, target_dar)
         if width >= height:
             target_width = round(height * ratio)
             if target_width % 2 != 0: target_width += 1
@@ -1757,29 +1960,52 @@ def get_target_ratio_dimensions(
         if target_height % 2 != 0: target_height += 1
         return width, target_height
     if selected_target_ratio == "Original": return width, height
-    return get_square_pixel_dimensions(width, height, sample_aspect_ratio)
+    return get_square_pixel_dimensions(width, height, sample_aspect_ratio, preserve_sar_pixels=preserve_sar_pixels)
 
-def get_ratio_lock_filter(width: int, height: int, sample_aspect_ratio: float, selected_target_ratio: str) -> str:
+def get_ratio_lock_filter(
+        width:                 int,
+        height:                int,
+        sample_aspect_ratio:   float,
+        selected_target_ratio: str,
+        preserve_sar_pixels:   bool = False,
+        ) -> str:
     # ffmpeg filter that stretches frames to the Target ratio dimensions, "" when
     # they already match. Supersedes the plain SAR correction when a ratio is forced.
-    target_width, target_height = get_target_ratio_dimensions(width, height, selected_target_ratio, sample_aspect_ratio)
+    target_width, target_height = get_target_ratio_dimensions(
+        width, height, selected_target_ratio, sample_aspect_ratio, preserve_sar_pixels=preserve_sar_pixels
+    )
     if (target_width, target_height) == (width, height): return ""
+    if preserve_sar_pixels:
+        return f"scale={target_width}:{target_height}:flags=lanczos,setsar=1"
     return f"scale={target_width}:{target_height},setsar=1"
 
-def get_ratio_locked_video_resolution(video_path: str, selected_target_ratio: str) -> tuple[int, int]:
+def get_ratio_locked_video_resolution(
+        video_path:            str,
+        selected_target_ratio: str,
+        preserve_sar_pixels:   bool = False,
+        ) -> tuple[int, int]:
     # Storage frame dimensions converted to the Target ratio dimensions
     video_capture = opencv_VideoCapture(video_path)
     width         = round(video_capture.get(CAP_PROP_FRAME_WIDTH))
     height        = round(video_capture.get(CAP_PROP_FRAME_HEIGHT))
     video_capture.release()
-    return get_target_ratio_dimensions(width, height, selected_target_ratio, get_video_sample_aspect_ratio(video_path))
+    return get_target_ratio_dimensions(
+        width, height, selected_target_ratio, get_video_sample_aspect_ratio(video_path),
+        preserve_sar_pixels=preserve_sar_pixels,
+    )
 
-def resize_image_to_ratio(image: numpy_ndarray, selected_target_ratio: str) -> numpy_ndarray:
+def resize_image_to_ratio(
+        image:                 numpy_ndarray,
+        selected_target_ratio: str,
+        preserve_sar_pixels:   bool = False,
+        ) -> numpy_ndarray:
     # Stretch an image to the Target ratio dimensions (no-op for Auto/Original and
     # when the dimensions already match), mirroring what the video extraction
     # filter does to each video frame
     height, width = get_image_resolution(image)
-    target_width, target_height = get_target_ratio_dimensions(width, height, selected_target_ratio)
+    target_width, target_height = get_target_ratio_dimensions(
+        width, height, selected_target_ratio, preserve_sar_pixels=preserve_sar_pixels
+    )
     if (target_width, target_height) == (width, height): return image
     return opencv_resize(image, (target_width, target_height), interpolation = INTER_AREA)
 
@@ -1917,10 +2143,12 @@ def build_video_frame_extraction_command(
         output_pattern:      str,
         video_fps:           float,
         pixel_aspect_filter: str = "",
+        pre_clean_filter:    str = "",
         ) -> list[str]:
     # The lossless FFV1 intermediate is decoded in software.  Automatic hardware
     # decode can select Vulkan, which cannot feed the CPU fps/MJPEG chain.
-    video_filter = f"{pixel_aspect_filter},fps={video_fps}" if pixel_aspect_filter else f"fps={video_fps}"
+    filters = [f for f in (pre_clean_filter, pixel_aspect_filter, f"fps={video_fps}") if f]
+    video_filter = ",".join(filters)
     return [
         FFMPEG_EXE_PATH,
         "-y",
@@ -2283,6 +2511,14 @@ def start_upscale(processing_config):
                 processing_config.selected_video_extension,
                 processing_config.selected_video_codec,
                 processing_config.selected_concurrency,
+                processing_config.selected_workflow,
+                processing_config.selected_stage2_model,
+                processing_config.selected_pre_clean,
+                processing_config.preserve_sar_pixels,
+                processing_config.encode_quality,
+                processing_config.audio_mode,
+                processing_config.color_bt709,
+                processing_config.vram_gb,
             )
         )
         prevent_sleep()
@@ -2315,6 +2551,14 @@ def _run_file_batch(
         selected_image_extension:   str,
         selected_video_extension:   str,
         selected_video_codec:       str,
+        selected_workflow:          str = "Custom",
+        selected_stage2_model:      str = "OFF",
+        selected_pre_clean:         str = "OFF",
+        preserve_sar_pixels:        bool = False,
+        encode_quality:             str = "standard",
+        audio_mode:                 str = "copy",
+        color_bt709:                bool = False,
+        vram_gb:                    int = 4,
         ) -> None:
     # QS_PATCH_CONCURRENT: one worker's share of the queue. Runs inline when
     # concurrency is OFF, or inside a child process when it is on.
@@ -2323,6 +2567,12 @@ def _run_file_batch(
         # worker through inheritance, and spawn has no inheritance to offer.
         video_frames_and_info_q = multiprocessing_Manager().Queue(maxsize=64)
     configure_realtime_logging(process_log_q)
+
+    effective_model_chain = (
+        workflow_engine.format_model_chain([selected_AI_model, selected_stage2_model])
+        if selected_stage2_model and selected_stage2_model != "OFF" and "+" not in selected_AI_model
+        else selected_AI_model
+    )
 
     try:
         AI_instance_for_images = None
@@ -2348,11 +2598,11 @@ def _run_file_batch(
                         video_path                  = file_path, 
                         file_number                 = file_number,
                         selected_output_path        = selected_output_path, 
-                        selected_AI_model           = selected_AI_model, 
+                        selected_AI_model           = effective_model_chain, 
                         selected_sharpening_amount  = selected_sharpening_amount,
                         selected_AI_multithreading  = selected_AI_multithreading,
                         selected_gpu                = selected_gpu,
-                        use_nvidia_deinterlace    = use_nvidia_deinterlace,
+                        use_nvidia_deinterlace      = use_nvidia_deinterlace,
                         input_resize_factor         = input_resize_factor,
                         output_resize_factor        = output_resize_factor,
                         tiles_resolution            = tiles_resolution,
@@ -2362,12 +2612,25 @@ def _run_file_batch(
                         selected_deinterlace        = selected_deinterlace,
                         selected_target_resolution  = selected_target_resolution,
                         selected_target_ratio       = selected_target_ratio,
-                        source_root                = source_root,
-                        process_log_q            = process_log_q,
+                        source_root                 = source_root,
+                        process_log_q               = process_log_q,
+                        selected_workflow           = selected_workflow,
+                        selected_pre_clean          = selected_pre_clean,
+                        preserve_sar_pixels         = preserve_sar_pixels,
+                        encode_quality              = encode_quality,
+                        audio_mode                  = audio_mode,
+                        color_bt709                 = color_bt709,
+                        vram_gb                     = vram_gb,
                     )
                 else:
                     if AI_instance_for_images is None:
-                        AI_instance_for_images = AI_upscale(selected_AI_model, selected_gpu, input_resize_factor, tiles_resolution)
+                        AI_instance_for_images = AI_upscale(
+                            effective_model_chain,
+                            selected_gpu,
+                            input_resize_factor,
+                            tiles_resolution,
+                            vram_gb = vram_gb,
+                        )
                 
                     upscale_image(
                         process_status_q           = process_status_q,
@@ -2375,7 +2638,7 @@ def _run_file_batch(
                         file_number                = file_number,
                         selected_output_path       = selected_output_path,
                         AI_instance                = AI_instance_for_images,
-                        selected_AI_model          = selected_AI_model,
+                        selected_AI_model          = effective_model_chain,
                         selected_image_extension   = selected_image_extension,
                         input_resize_factor        = input_resize_factor,
                         output_resize_factor       = output_resize_factor,
@@ -2383,6 +2646,8 @@ def _run_file_batch(
                         selected_target_ratio      = selected_target_ratio,
                         selected_sharpening_amount = selected_sharpening_amount,
                         source_root                = source_root,
+                        selected_workflow          = selected_workflow,
+                        preserve_sar_pixels        = preserve_sar_pixels,
                     )
 
                 if check_if_file_is_video(file_path) and not event_stop_upscale_process.is_set():
@@ -2424,6 +2689,14 @@ def upscale_orchestrator(
         selected_video_extension:   str,
         selected_video_codec:       str,
         selected_concurrency:       int = 1,
+        selected_workflow:          str = "Custom",
+        selected_stage2_model:      str = "OFF",
+        selected_pre_clean:         str = "OFF",
+        preserve_sar_pixels:        bool = False,
+        encode_quality:             str = "standard",
+        audio_mode:                 str = "copy",
+        color_bt709:                bool = False,
+        vram_gb:                    int = 4,
         ) -> None:
     configure_realtime_logging(process_log_q)
 
@@ -2438,7 +2711,9 @@ def upscale_orchestrator(
                 use_nvidia_deinterlace, tiles_resolution, selected_sharpening_amount,
                 selected_keep_frames, selected_deinterlace, selected_target_resolution,
                 selected_target_ratio, selected_image_extension, selected_video_extension,
-                selected_video_codec,
+                selected_video_codec, selected_workflow, selected_stage2_model,
+                selected_pre_clean, preserve_sar_pixels, encode_quality, audio_mode,
+                color_bt709, vram_gb,
             )
         else:
             threads_per_task = max(1, int(selected_AI_multithreading) // tasks)
@@ -2462,6 +2737,8 @@ def upscale_orchestrator(
                         tiles_resolution, selected_sharpening_amount, selected_keep_frames,
                         selected_deinterlace, selected_target_resolution, selected_target_ratio,
                         selected_image_extension, selected_video_extension, selected_video_codec,
+                        selected_workflow, selected_stage2_model, selected_pre_clean,
+                        preserve_sar_pixels, encode_quality, audio_mode, color_bt709, vram_gb,
                     ),
                 )
                 child.start()
@@ -2500,7 +2777,9 @@ def upscale_image(
         selected_target_resolution: str = "OFF",
         selected_target_ratio:      str = "Auto",
         selected_sharpening_amount: float = 0,
-        source_root:                Optional[str] = None
+        source_root:                Optional[str] = None,
+        selected_workflow:          str = "Custom",
+        preserve_sar_pixels:        bool = False,
         ) -> None:
 
     write_process_status(process_status_q, f"{file_number}. Upscaling image")
@@ -2519,6 +2798,7 @@ def upscale_image(
             starting_image.shape[1],
             starting_image.shape[0],
             selected_target_ratio,
+            preserve_sar_pixels = preserve_sar_pixels,
         )
         output_resize_factor = calculate_output_factor_for_target(
             source_width        = ratio_width,
@@ -2531,7 +2811,11 @@ def upscale_image(
     # 2b. Apply the Target ratio to the image itself (stretch to the locked
     # ratio, or the SAR-corrected display size), so the saved output matches
     # the video pipeline's aspect-ratio handling
-    starting_image = resize_image_to_ratio(starting_image, selected_target_ratio)
+    starting_image = resize_image_to_ratio(
+        starting_image,
+        selected_target_ratio,
+        preserve_sar_pixels = preserve_sar_pixels,
+    )
 
     upscaled_image_path = prepare_output_image_filename(
         image_path,
@@ -2541,6 +2825,7 @@ def upscale_image(
         selected_sharpening_amount,
         source_root,
         selected_target_ratio,
+        selected_workflow = selected_workflow,
     )
     os_makedirs(os_path_dirname(upscaled_image_path), exist_ok=True)
     
@@ -2588,7 +2873,8 @@ def upscale_video_frames_async(
         selected_AI_model   = video_upscale_task.selected_AI_model, 
         selected_gpu        = video_upscale_task.selected_gpu, 
         input_resize_factor = video_upscale_task.input_resize_factor, 
-        tiles_resolution    = video_upscale_task.tiles_resolution
+        tiles_resolution    = video_upscale_task.tiles_resolution,
+        vram_gb             = getattr(video_upscale_task, "vram_gb", None),
     )
 
     for input_path, output_path in frame_chunk:
@@ -2637,6 +2923,51 @@ def upscale_video_frames_async(
 
 # -------------------------------------
 
+def build_final_video_vf(
+        target_width:   int,
+        target_height:  int,
+        codec:          str,
+        encode_quality: str = "standard",
+        color_bt709:    bool = False,
+        ) -> str:
+    even_w = target_width & ~1
+    even_h = target_height & ~1
+    if encode_quality == "hq_10bit" and codec == "libx265":
+        pix_fmt = "yuv420p10le"
+    elif encode_quality == "hq_10bit" and codec == "hevc_nvenc":
+        pix_fmt = "p010le"
+    else:
+        pix_fmt = "yuv420p"
+    if color_bt709:
+        return f"scale={even_w}:{even_h}:flags=lanczos:in_color_matrix=bt601:out_color_matrix=bt709,format={pix_fmt}"
+    return f"scale={even_w}:{even_h}:flags=lanczos,format={pix_fmt}"
+
+def build_video_codec_args(codec: str, encode_quality: str = "standard") -> list[str]:
+    if encode_quality == "hq_10bit":
+        if codec == "libx265":
+            return ["-c:v", codec, "-crf", "18", "-preset", "medium"]
+        if codec == "hevc_nvenc":
+            return ["-c:v", codec, "-rc", "vbr", "-cq", "19", "-b:v", "0", "-preset", "p5"]
+        if codec == "libx264":
+            return ["-c:v", codec, "-crf", "17", "-preset", "medium"]
+        if codec == "h264_nvenc":
+            return ["-c:v", codec, "-rc", "vbr", "-cq", "18", "-b:v", "0", "-preset", "p5"]
+    return ["-c:v", codec, "-b:v", "50000k"]
+
+def build_audio_args(audio_mode: str = "copy") -> list[str]:
+    if audio_mode == "aac_192k":
+        return ["-c:a", "aac", "-b:a", "192k", "-ac", "2"]
+    if audio_mode == "left_mono":
+        return ["-af", "pan=stereo|c0=c0|c1=c0", "-c:a", "aac", "-b:a", "192k"]
+    if audio_mode == "right_mono":
+        return ["-af", "pan=stereo|c0=c1|c1=c1", "-c:a", "aac", "-b:a", "192k"]
+    return ["-c:a", "copy"]
+
+def build_color_metadata_args(color_bt709: bool = False) -> list[str]:
+    if color_bt709:
+        return ["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709"]
+    return []
+
 def upscale_video(
         process_status_q:           multiprocessing_Queue,
         process_log_q,
@@ -2660,6 +2991,13 @@ def upscale_video(
         source_root:                Optional[str],
         selected_target_resolution: str = "OFF",
         selected_target_ratio:      str = "Auto",
+        selected_workflow:          str = "Custom",
+        selected_pre_clean:         str = "OFF",
+        preserve_sar_pixels:        bool = False,
+        encode_quality:             str = "standard",
+        audio_mode:                 str = "copy",
+        color_bt709:                bool = False,
+        vram_gb:                    int = 4,
         ) -> None:
     
     # Internal functions
@@ -2754,6 +3092,8 @@ def upscale_video(
             raw_frames_directory:       str,
             video_path:                 str,
             selected_target_ratio:      str = "Auto",
+            selected_pre_clean:         str = "OFF",
+            preserve_sar_pixels:        bool = False,
             ) -> list[str]:
 
         extracted_frame_count = [0]
@@ -2761,7 +3101,7 @@ def upscale_video(
         # 1. Get total number of frames and fps
         video_capture       = opencv_VideoCapture(video_path)
         video_frames_number = int(video_capture.get(CAP_PROP_FRAME_COUNT))
-        video_fps           = sanitize_fps(video_capture.get(CAP_PROP_FPS))
+        video_fps           = get_video_fps(video_path)
         video_width         = round(video_capture.get(CAP_PROP_FRAME_WIDTH))
         video_height        = round(video_capture.get(CAP_PROP_FRAME_HEIGHT))
         video_capture.release()
@@ -2771,9 +3111,20 @@ def upscale_video(
         #       square pixels so the displayed aspect ratio is preserved
         #     - Original: keep the stored pixels as-is
         #     - a forced ratio (4:3 etc.): stretch the frames to that exact ratio
-        pixel_aspect_filter = get_ratio_lock_filter(video_width, video_height, get_video_sample_aspect_ratio(video_path), selected_target_ratio)
+        #     - preserve_sar_pixels=True: scale UP the shorter side (352x240 -> 352x264)
+        pixel_aspect_filter = get_ratio_lock_filter(
+            video_width,
+            video_height,
+            get_video_sample_aspect_ratio(video_path),
+            selected_target_ratio,
+            preserve_sar_pixels = preserve_sar_pixels,
+        )
         if pixel_aspect_filter:
             print(f"[Resolution] Aspect ratio correction: {pixel_aspect_filter}")
+
+        pre_clean_filter = get_pre_clean_filter(selected_pre_clean)
+        if pre_clean_filter:
+            print(f"[Pre-clean] Applying filter: {pre_clean_filter}")
 
         # 2. Create directory to extract frames
         os_makedirs(raw_frames_directory, mode=0o777, exist_ok=True)
@@ -2787,6 +3138,7 @@ def upscale_video(
             output_pattern,
             video_fps,
             pixel_aspect_filter,
+            pre_clean_filter = pre_clean_filter,
         )
 
         # 4. Execute FFMPEG command
@@ -2944,39 +3296,50 @@ def upscale_video(
             if getattr(video_upscale_task, "progress_error", None) is not None:
                 raise RuntimeError(f"Frame completion monitor failed: {video_upscale_task.progress_error}")
 
-    def encode_upscaled_video(process_status_q: multiprocessing_Queue, video_upscale_task: VideoUpscaleTask) -> None:
-
-        # QS_PATCH_ENCODE_ROBUST: the output folder may not exist yet.
-        _out_dir = os_path_dirname(video_upscale_task.video_output_path)
+    def encode_frames_to_video(
+            process_status_q:   multiprocessing_Queue,
+            video_upscale_task: VideoUpscaleTask,
+            frame_paths:        list[str],
+            output_path:        str,
+            include_audio:      bool = True,
+            status_label:       Optional[str] = None,
+            ) -> bool:
+        _out_dir = os_path_dirname(output_path)
         if _out_dir and not os_path_exists(_out_dir):
             os_makedirs(_out_dir, mode=0o777, exist_ok=True)
 
-        encoded_frame_count = [0]
-
-        # Cleaning files from previous encoding
-        delete_file(video_upscale_task.ffmpeg_txt_file_path)
-
-        # Create a file .txt with all upscaled video frames paths || this file is essential
-        with os_fdopen(os_open(video_upscale_task.ffmpeg_txt_file_path, os_O_WRONLY | os_O_CREAT | os_O_TRUNC, 0o777), 'w', encoding="utf-8") as txt:
-            for frame_path in video_upscale_task.upscaled_frame_paths:
+        txt_path = f"{os_path_splitext(output_path)[0]}.txt"
+        delete_file(txt_path)
+        with os_fdopen(os_open(txt_path, os_O_WRONLY | os_O_CREAT | os_O_TRUNC, 0o777), 'w', encoding="utf-8") as txt:
+            for frame_path in frame_paths:
                 if not os_path_exists(frame_path):
                     raise RuntimeError(f"Cannot encode: saved frame missing: {frame_path}")
                 safe_path = os_path_abspath(frame_path).replace("\\", "/").replace("'", "'\\''")
                 txt.write(f"file '{safe_path}' \n")
 
-        # Create the upscaled video trying with selected codec OR x264 codec fallback
-        codecs_to_try = [video_upscale_task.effective_codec, "libx264"]
+        codecs_to_try = [(video_upscale_task.effective_codec, video_upscale_task.encode_quality, video_upscale_task.audio_mode)]
+        if include_audio and video_upscale_task.audio_mode == "copy":
+            codecs_to_try.append((video_upscale_task.effective_codec, video_upscale_task.encode_quality, "aac_192k"))
+        if video_upscale_task.effective_codec != "libx264" or video_upscale_task.encode_quality != "standard":
+            codecs_to_try.append(("libx264", "standard", "aac_192k" if include_audio and video_upscale_task.audio_mode == "copy" else video_upscale_task.audio_mode))
 
-        total_frames = video_upscale_task.extracted_frames_number
-
+        total_frames = len(frame_paths)
         startupinfo = get_subprocess_startupinfo()
+        encoded_frame_count = [0]
+        label = status_label or f"{file_number}. Encoding upscaled video"
 
-        for current_codec in codecs_to_try:
-            print(f"[FFMPEG] upscaled video encoding with ({current_codec})")
+        for idx, (current_codec, cur_quality, cur_audio) in enumerate(codecs_to_try):
+            print(f"[FFMPEG] upscaled video encoding with ({current_codec}, quality={cur_quality}, audio={cur_audio if include_audio else 'none'})")
             encoded_frame_count[0] = 0
             ffmpeg_process = None
-
             try:
+                vf = build_final_video_vf(
+                    video_upscale_task.target_width,
+                    video_upscale_task.target_height,
+                    current_codec,
+                    encode_quality = cur_quality,
+                    color_bt709    = video_upscale_task.color_bt709,
+                )
                 encoding_command = [
                     str(FFMPEG_EXE_PATH),
                     "-y",
@@ -2986,43 +3349,46 @@ def upscale_video(
                     "-f",          "concat",
                     "-safe",       "0",
                     "-r",          str(video_upscale_task.video_fps),
-                    "-i",          str(video_upscale_task.ffmpeg_txt_file_path),
-                    "-i",          str(video_upscale_task.video_path),
-                    "-map",        "0:v:0",
-                    "-map",        "1:a?",
-                    "-c:v",        str(current_codec),
-                    "-c:a",        "copy",
-                    "-g",          str(video_upscale_task.video_fps),
-                    # QS_PATCH_ENCODE_ROBUST: encoders reject odd dimensions
-                    "-vf",         f"scale={video_upscale_task.target_width & ~1}:{video_upscale_task.target_height & ~1},format=yuv420p",
-                    "-color_range","tv",
-                    "-movflags",   "+faststart",
-                    "-b:v",        "50000k",
-                    str(video_upscale_task.video_output_path)
+                    "-i",          str(txt_path),
                 ]
+                if include_audio:
+                    encoding_command.extend([
+                        "-i", str(video_upscale_task.video_path),
+                        "-map", "0:v:0",
+                        "-map", "1:a?",
+                    ])
+                encoding_command.extend(build_video_codec_args(str(current_codec), cur_quality))
+                if include_audio:
+                    encoding_command.extend(build_audio_args(cur_audio))
+                encoding_command.extend([
+                    "-g",          str(max(1, round(video_upscale_task.video_fps))),
+                    "-vf",         vf,
+                    "-color_range","tv",
+                    *build_color_metadata_args(video_upscale_task.color_bt709),
+                    "-movflags",   "+faststart",
+                    str(output_path),
+                ])
 
                 ffmpeg_process = run_ffmpeg_with_progress(
                     command          = encoding_command,
                     frame_counter    = encoded_frame_count,
                     total_frames     = total_frames,
-                    status_prefix    = f"{file_number}. Encoding upscaled video",
+                    status_prefix    = label,
                     process_status_q = process_status_q,
                     event_stop       = event_stop_upscale_process,
                     startupinfo      = startupinfo,
                     idle_priority    = True,
                 )
                 if ffmpeg_process is None:
-                    return
+                    return False
 
                 if ffmpeg_process.returncode != 0:
                     raise RuntimeError(f"ffmpeg exited with code {ffmpeg_process.returncode}")
 
-                delete_file(video_upscale_task.ffmpeg_txt_file_path)
+                delete_file(txt_path)
                 print(f"[FFMPEG] encoding completed with ({current_codec})")
-                break
-
+                return True
             except Exception as e:
-                # QS_PATCH_ENCODE_ROBUST: upstream swallowed ffmpeg's own message.
                 _errors = getattr(ffmpeg_process, "ffmpeg_errors", None) if ffmpeg_process else None
                 if _errors:
                     print(f"[FFMPEG] {current_codec} stderr:", flush=True)
@@ -3034,12 +3400,129 @@ def upscale_video(
                         ffmpeg_process.wait(timeout=10)
                     except subprocess_TimeoutExpired:
                         print("[FFMPEG] Process did not exit after kill()")
-                if current_codec != "libx264":
-                    write_process_status(process_status_q, f"{file_number}. Encoding upscaled video (x264 fallback)")
-                    delete_file(video_upscale_task.video_output_path)
+                if idx + 1 < len(codecs_to_try):
+                    write_process_status(process_status_q, f"{label} (fallback)")
+                    delete_file(output_path)
                     continue
-                else:
-                    raise RuntimeError(f"Video encoding failed with all codecs: {e}")
+                raise RuntimeError(f"Video encoding failed with all codecs: {e}")
+        return False
+
+    def encode_upscaled_video(process_status_q: multiprocessing_Queue, video_upscale_task: VideoUpscaleTask) -> None:
+        encode_frames_to_video(
+            process_status_q,
+            video_upscale_task,
+            video_upscale_task.upscaled_frame_paths,
+            video_upscale_task.video_output_path,
+            include_audio = True,
+        )
+
+    def concat_video_chunks(
+            process_status_q:   multiprocessing_Queue,
+            video_upscale_task: VideoUpscaleTask,
+            chunk_paths:        list[str],
+            ) -> None:
+        concat_txt = os_path_join(video_upscale_task.chunks_directory, "chunks.txt")
+        with os_fdopen(os_open(concat_txt, os_O_WRONLY | os_O_CREAT | os_O_TRUNC, 0o777), "w", encoding="utf-8") as txt:
+            for chunk_path in chunk_paths:
+                safe_path = os_path_abspath(chunk_path).replace("\\", "/").replace("'", "'\\''")
+                txt.write(f"file '{safe_path}' \n")
+
+        audio_attempts = [video_upscale_task.audio_mode]
+        if video_upscale_task.audio_mode == "copy":
+            audio_attempts.append("aac_192k")
+
+        startupinfo = get_subprocess_startupinfo()
+        for idx, cur_audio in enumerate(audio_attempts):
+            cmd = [
+                str(FFMPEG_EXE_PATH), "-y", "-loglevel", "error", "-progress", "pipe:1", "-nostats",
+                "-f", "concat", "-safe", "0", "-i", str(concat_txt),
+                "-i", str(video_upscale_task.video_path),
+                "-map", "0:v:0", "-map", "1:a?",
+                "-c:v", "copy",
+                *build_audio_args(cur_audio),
+                *build_color_metadata_args(video_upscale_task.color_bt709),
+                "-movflags", "+faststart",
+                str(video_upscale_task.video_output_path),
+            ]
+            proc = run_ffmpeg_with_progress(
+                command          = cmd,
+                frame_counter    = [0],
+                total_frames     = video_upscale_task.extracted_frames_number,
+                status_prefix    = f"{file_number}. Muxing video chunks",
+                process_status_q = process_status_q,
+                event_stop       = event_stop_upscale_process,
+                startupinfo      = startupinfo,
+                idle_priority    = True,
+            )
+            if proc is None:
+                return
+            if proc.returncode == 0:
+                delete_file(concat_txt)
+                return
+            if idx + 1 == len(audio_attempts):
+                errors = "\n".join(getattr(proc, "ffmpeg_errors", []))
+                raise RuntimeError(f"Chunk muxing failed: {errors}")
+
+    def upscale_video_chunked(
+            process_status_q:           multiprocessing_Queue,
+            video_frames_and_info_q:    multiprocessing_Queue,
+            event_stop_upscale_process: multiprocessing_Event, # type: ignore
+            file_number:                int,
+            video_upscale_task:         VideoUpscaleTask,
+            ) -> bool:
+        os_makedirs(video_upscale_task.chunks_directory, mode=0o777, exist_ok=True)
+        total_frames = video_upscale_task.extracted_frames_number
+        total_chunks = (total_frames + CHUNK_SIZE_FRAMES - 1) // CHUNK_SIZE_FRAMES
+        chunk_paths: list[str] = []
+
+        for chunk_idx in range(total_chunks):
+            if event_stop_upscale_process.is_set():
+                return False
+            start_i = chunk_idx * CHUNK_SIZE_FRAMES
+            end_i = min(total_frames, start_i + CHUNK_SIZE_FRAMES)
+            chunk_path = os_path_join(video_upscale_task.chunks_directory, f"chunk_{chunk_idx:04d}.mkv")
+            chunk_paths.append(chunk_path)
+
+            if os_path_exists(chunk_path) and os.path.getsize(chunk_path) > 0:
+                print(f"[Chunk] Skipping already completed chunk {chunk_idx + 1}/{total_chunks}: {chunk_path}")
+                continue
+
+            raw_slice = video_upscale_task.extracted_frames_paths[start_i:end_i]
+            up_slice = video_upscale_task.upscaled_frame_paths[start_i:end_i]
+            missing = [(i, o) for i, o in zip(raw_slice, up_slice) if not os_path_exists(o)]
+            video_upscale_task.frames_paths_to_upscale = missing
+            video_upscale_task.frames_chunks_list = [
+                list(c) for c in numpy_array_split(missing, video_upscale_task.optimal_threads_number)
+            ] if missing else []
+            video_upscale_task.upscaled_frames_counter = start_i + (len(raw_slice) - len(missing))
+
+            write_process_status(process_status_q, f"{file_number}. Upscaling chunk {chunk_idx + 1}/{total_chunks}")
+            upscale_video_frames(
+                process_status_q           = process_status_q,
+                video_frames_and_info_q    = video_frames_and_info_q,
+                event_stop_upscale_process = event_stop_upscale_process,
+                file_number                = file_number,
+                video_upscale_task         = video_upscale_task,
+            )
+            if event_stop_upscale_process.is_set():
+                return False
+
+            ok = encode_frames_to_video(
+                process_status_q,
+                video_upscale_task,
+                up_slice,
+                chunk_path,
+                include_audio = False,
+                status_label  = f"{file_number}. Encoding chunk {chunk_idx + 1}/{total_chunks}",
+            )
+            if not ok:
+                return False
+            # Reclaim 4K upscaled frame disk space immediately after each chunk encodes.
+            for up_path in up_slice:
+                delete_file(up_path)
+
+        concat_video_chunks(process_status_q, video_upscale_task, chunk_paths)
+        return not event_stop_upscale_process.is_set()
 
 
     
@@ -3053,7 +3536,11 @@ def upscale_video(
     # resolution it produces is what must be matched.
     target_size = get_target_resolution_height(selected_target_resolution)
     if target_size > 0:
-        source_width, source_height = get_ratio_locked_video_resolution(video_path, selected_target_ratio)
+        source_width, source_height = get_ratio_locked_video_resolution(
+            video_path,
+            selected_target_ratio,
+            preserve_sar_pixels = preserve_sar_pixels,
+        )
         output_resize_factor = calculate_output_factor_for_target(
             source_width        = source_width,
             source_height       = source_height,
@@ -3078,6 +3565,13 @@ def upscale_video(
         selected_deinterlace        = selected_deinterlace,
         selected_target_ratio       = selected_target_ratio,
         source_root                 = source_root,
+        selected_workflow           = selected_workflow,
+        selected_pre_clean          = selected_pre_clean,
+        preserve_sar_pixels         = preserve_sar_pixels,
+        encode_quality              = encode_quality,
+        audio_mode                  = audio_mode,
+        color_bt709                 = color_bt709,
+        vram_gb                     = vram_gb,
     )
         
     extracted_frames_paths = get_frames_for_resume(
@@ -3113,7 +3607,7 @@ def upscale_video(
                 source_video_path          = video_path,
                 deinterlaced_video_path    = frame_source_path,
                 deinterlace_filter         = deinterlace_filter,
-                use_cuda                  = use_cuda_deinterlace,
+                use_cuda                   = use_cuda_deinterlace,
             )
             if frame_source_path is None: return
 
@@ -3126,28 +3620,38 @@ def upscale_video(
             raw_frames_directory       = video_upscale_task.raw_frames_directory,
             video_path                 = frame_source_path,
             selected_target_ratio      = selected_target_ratio,
+            selected_pre_clean         = selected_pre_clean,
+            preserve_sar_pixels        = preserve_sar_pixels,
         )
     
     if not extracted_frames_paths: return
 
     video_upscale_task._complete_init(extracted_frames_paths)
 
+    # 2. Upscaling + encoding (chunked when keep_frames=False and video > CHUNK_SIZE_FRAMES)
+    if not selected_keep_frames and video_upscale_task.extracted_frames_number > CHUNK_SIZE_FRAMES:
+        completed = upscale_video_chunked(
+            process_status_q           = process_status_q,
+            video_frames_and_info_q    = video_frames_and_info_q,
+            event_stop_upscale_process = event_stop_upscale_process,
+            file_number                = file_number,
+            video_upscale_task         = video_upscale_task,
+        )
+        if not completed: return
+    else:
+        write_process_status(process_status_q, f"{file_number}. Upscaling video") 
+        upscale_video_frames(
+            process_status_q           = process_status_q, 
+            video_frames_and_info_q    = video_frames_and_info_q,
+            event_stop_upscale_process = event_stop_upscale_process,
+            file_number                = file_number,
+            video_upscale_task         = video_upscale_task
+        )
 
-    # 2. Upscaling video frames
-    write_process_status(process_status_q, f"{file_number}. Upscaling video") 
-    upscale_video_frames(
-        process_status_q           = process_status_q, 
-        video_frames_and_info_q    = video_frames_and_info_q,
-        event_stop_upscale_process = event_stop_upscale_process,
-        file_number                = file_number,
-        video_upscale_task         = video_upscale_task
-    )
-
-
-    # 3. Video encoding
-    if event_stop_upscale_process.is_set(): return
-    write_process_status(process_status_q, f"{file_number}. Encoding upscaled video")
-    encode_upscaled_video(process_status_q, video_upscale_task)
+        # 3. Video encoding
+        if event_stop_upscale_process.is_set(): return
+        write_process_status(process_status_q, f"{file_number}. Encoding upscaled video")
+        encode_upscaled_video(process_status_q, video_upscale_task)
 
 
     # 4. Delete frames folder
@@ -3561,7 +4065,10 @@ class FileWidget(CTkScrollableFrame):
         offset = max(0, self._parent_canvas.canvasy(0) / scale - 40)
         last_start      = max(0, len(self.file_list) - self.WINDOW_SIZE)
         emulated_height = len(self.file_list) * self.CARD_HEIGHT
-        proportional    = emulated_height > self.MAX_SCROLL_TRAVEL
+        # CTk scales frame heights by widget scaling, so keep the logical travel
+        # inside the X11 32k pixmap budget after scaling.
+        max_logical_travel = max(self.WINDOW_SIZE * self.CARD_HEIGHT + 2, int(self.MAX_SCROLL_TRAVEL / max(1.0, scale)) - 2)
+        proportional       = emulated_height > max_logical_travel
 
         if proportional:
             # Compressed layout: the spacers always add up to one fixed travel
@@ -3571,7 +4078,7 @@ class FileWidget(CTkScrollableFrame):
             span      = min(0.999, max(view_last - view_first, 0.0))   # visible share of the scroll region
             position  = min(1.0, max(0.0, view_first / (1.0 - span)))
             # Two spare pixels: an empty spacer is still configured with height 1.
-            travel = self.MAX_SCROLL_TRAVEL - self.WINDOW_SIZE * self.CARD_HEIGHT - 2
+            travel = max_logical_travel - self.WINDOW_SIZE * self.CARD_HEIGHT - 2
             start     = round(position * last_start)
             top       = round(position * travel)
             bottom    = travel - top
@@ -3865,9 +4372,11 @@ class FileWidget(CTkScrollableFrame):
         output_height = round(ai_height * output_factor)
 
         # (label, detail, resolution, is_ai)
+        stage_count = len(workflow_engine.parse_model_chain(get_current_effective_model_chain())) if app_state is not None else 1
+        ai_detail = f"x{self.upscale_factor} ({stage_count}-stg)" if stage_count > 1 else f"x{self.upscale_factor}"
         return [
             ("Input",  f"{self.input_resize_factor}%",  f"{input_width}×{input_height}",   False),
-            ("AI",     f"x{self.upscale_factor}",       f"{ai_width}×{ai_height}",         True),
+            ("AI",     ai_detail,                       f"{ai_width}×{ai_height}",         True),
             ("Output", f"{output_factor * 100:g}%", f"{output_width}×{output_height}", False),
         ]
 
@@ -3969,6 +4478,24 @@ def _refresh_file_widget():
 def get_current_ai_model() -> str:
     return app_state.preferences.ai_model
 
+def get_current_effective_model_chain() -> str:
+    if app_state is None:
+        return AI_models_list[0]
+    wf_label = app_state.preferences.workflow
+    if wf_label and wf_label != "Custom":
+        try:
+            preset = workflow_engine.get_workflow_preset(wf_label)
+            if preset.id != "custom":
+                stages = workflow_engine.resolve_preset_stages(preset, DISCOVERED_MODELS)
+                return workflow_engine.format_model_chain(stages)
+        except KeyError:
+            pass
+    base = app_state.preferences.ai_model
+    stage2 = app_state.preferences.stage2_model
+    if stage2 and stage2 not in ("OFF", MENU_LIST_SEPARATOR[0]) and "+" not in base:
+        return workflow_engine.format_model_chain([base, stage2])
+    return base
+
 def get_current_ai_multithreading() -> int:
     if app_state.preferences.ai_multithreading == "OFF":
         return 1
@@ -3998,7 +4525,13 @@ def get_first_file_source_dimensions() -> Optional[tuple[int, int]]:
     data = widget.media_data.get(file_path) if widget is not None else None
     if data is None:
         return None
-    return get_target_ratio_dimensions(data["width"], data["height"], app_state.preferences.target_ratio, data["sar"])
+    return get_target_ratio_dimensions(
+        data["width"],
+        data["height"],
+        app_state.preferences.target_ratio,
+        data["sar"],
+        preserve_sar_pixels = app_state.preferences.preserve_sar_pixels,
+    )
 
 def update_output_scale_for_target_resolution(a = None, b = None, c = None) -> None:
     # Recompute the Output scale % textbox when a target resolution preset is active.
@@ -4018,6 +4551,7 @@ def update_output_scale_for_target_resolution(a = None, b = None, c = None) -> N
         source_dimensions[0],
         source_dimensions[1],
         app_state.preferences.target_ratio,
+        preserve_sar_pixels = app_state.preferences.preserve_sar_pixels,
     )
 
     try:
@@ -4043,7 +4577,8 @@ def _completed_video_key(video_path: str, config=None, source_key=None) -> tuple
     # changing AI model/sharpening/resize factors doesn't keep showing a stale 100% badge.
     data = app_state.file_widget.media_data.get(video_path, {}) if app_state.file_widget is not None else {}
     if config is None:
-        model, sharpening = get_current_ai_model(), get_current_sharpening_amount()
+        model, sharpening = get_current_effective_model_chain(), get_current_sharpening_amount()
+        workflow_id = app_state.preferences.workflow
         try:
             input_factor = float(app_state.selected_input_resize_factor.get()) / 100
             output_factor = float(app_state.selected_output_resize_factor.get()) / 100
@@ -4055,13 +4590,14 @@ def _completed_video_key(video_path: str, config=None, source_key=None) -> tuple
         output_path, source_root = app_state.selected_output_path.get(), app_state.source_root
     else:
         model, sharpening = config.selected_AI_model, config.selected_sharpening_amount
+        workflow_id = getattr(config, "selected_workflow", "Custom")
         input_factor, output_factor = config.input_resize_factor, config.output_resize_factor
         ratio, target = config.selected_target_ratio, config.selected_target_resolution
         deinterlace = config.selected_deinterlace
         codec, extension = config.selected_video_codec, config.selected_video_extension
         output_path, source_root = config.selected_output_path, config.source_root
     directory = _build_output_path_base(video_path, output_path, source_root)
-    directory += _build_name_suffix(model, sharpening, ratio)
+    directory += _build_name_suffix(model, sharpening, ratio, selected_workflow=workflow_id)
     if get_target_resolution_height(target) > 0:
         output_factor = None  # The preset determines this separately for each file.
     return (
@@ -4085,9 +4621,11 @@ def build_processing_config() -> Optional[ProcessingConfig]:
     app_state.selected_file_list = selected_file_list
 
 
-    # AI model
-    selected_AI_model = get_current_ai_model()
-    if selected_AI_model == MENU_LIST_SEPARATOR[0]:
+    # AI model (or multi-stage chain from active Workflow / Stage 2)
+    selected_AI_model = get_current_effective_model_chain()
+    first_stage = workflow_engine.parse_model_chain(selected_AI_model)
+    first_model = first_stage[0] if first_stage else selected_AI_model
+    if not first_model or first_model == MENU_LIST_SEPARATOR[0]:
         app_state.info_message.set("Please select the AI model")
         return None
 
@@ -4129,10 +4667,16 @@ def build_processing_config() -> Optional[ProcessingConfig]:
         app_state.info_message.set("GPU VRAM value must be a value > 0")
         return None
 
-    vram_multiplier  = VRAM_model_usage.get(selected_AI_model, 1)
-    tiles_resolution = int(vram_multiplier * vram_limiter_gb * 100)
+    vram_multiplier  = VRAM_model_usage.get(first_model, 1.5)
+    tiles_resolution = max(256, int(vram_multiplier * vram_limiter_gb * 100))
 
     selected_gpu = GPU.find(app_state.preferences.gpu)
+
+    workflow_id = "Custom"
+    try:
+        workflow_id = workflow_engine.get_workflow_preset(app_state.preferences.workflow).id
+    except KeyError:
+        pass
 
     return ProcessingConfig(
         selected_file_list         = list(selected_file_list),
@@ -4158,6 +4702,14 @@ def build_processing_config() -> Optional[ProcessingConfig]:
         selected_video_extension   = app_state.preferences.video_extension,
         selected_video_codec       = app_state.preferences.video_codec,
         selected_concurrency       = get_current_concurrency(),
+        selected_workflow          = workflow_id,
+        selected_stage2_model      = app_state.preferences.stage2_model,
+        selected_pre_clean         = app_state.preferences.pre_clean,
+        preserve_sar_pixels        = app_state.preferences.preserve_sar_pixels,
+        encode_quality             = app_state.preferences.encode_quality,
+        audio_mode                 = app_state.preferences.audio_mode,
+        color_bt709                = app_state.preferences.color_bt709,
+        vram_gb                    = vram_limiter_gb,
     )
 
 def missing_runtime_dependencies() -> list[str]:
@@ -4235,9 +4787,88 @@ def check_disk_space(output_path: str, selected_file_list: list[str]) -> Optiona
     return None
 
 def get_upscale_factor() -> int:
-    selected_AI_model = get_current_ai_model()
-    if MENU_LIST_SEPARATOR[0] in selected_AI_model: return 0
-    return get_model_upscale_factor(selected_AI_model)
+    chain = get_current_effective_model_chain()
+    first = workflow_engine.parse_model_chain(chain)
+    if not first or MENU_LIST_SEPARATOR[0] in first[0]:
+        return 0
+    return get_model_upscale_factor(chain)
+
+def test_workflow_button_command() -> None:
+    if app_state.closing or app_state.starting or app_state.stopping or app_state.testing_workflow or app_state.process_upscale_orchestrator is not None:
+        return
+    if not app_state.selected_file_list:
+        app_state.info_message.set("Select a video first")
+        return
+    first_file = app_state.selected_file_list[0]
+    if not check_if_file_is_video(first_file):
+        app_state.info_message.set("TEST requires a video file")
+        return
+    if missing_ffmpeg():
+        show_error_message(MISSING_FFMPEG_MESSAGE)
+        return
+
+    out_base = app_state.selected_output_path.get()
+    if out_base == OUTPUT_PATH_CODED:
+        out_base = os_path_dirname(first_file)
+    stem = os_path_splitext(os_path_basename(first_file))[0]
+    test_dir = os_path_join(out_base, f"WorkflowTest_{stem}")
+
+    try:
+        vram_gb = max(1, int(float(str(app_state.selected_VRAM_limiter.get()))))
+    except Exception:
+        vram_gb = 6
+    gpu_id = GPU.device_id_for(app_state.preferences.gpu)
+
+    wf_choice = app_state.preferences.workflow
+    try:
+        preset = workflow_engine.get_workflow_preset(wf_choice)
+    except KeyError:
+        preset = workflow_engine.get_workflow_preset("custom")
+    test_ids = None if preset.id == "custom" else [preset.id]
+
+    app_state.testing_workflow = True
+    app_state.info_message.set("Testing workflows…")
+
+    def worker():
+        try:
+            report = workflow_engine.run_workflow_comparison_test(
+                input_path=first_file,
+                output_dir=test_dir,
+                workflow_ids=test_ids,
+                start_sec="auto",
+                duration_sec=3.0,
+                encode_clips=True,
+                gpu_device_id=gpu_id,
+                vram_gb=vram_gb,
+                progress_cb=lambda msg: app_state.info_message.set(msg[:42]) if not app_state.closing else None,
+            )
+            rec = report.get("recommended_workflow", "")
+            msg = f"Test done: {rec}" if rec else "Test completed"
+            print(f"[TEST] Report saved: {report.get('markdown_report', test_dir)}")
+            if not app_state.closing:
+                app_state.window.after(0, lambda: (
+                    app_state.info_message.set(msg),
+                    open_info_messagebox(
+                        "Workflow Test Complete",
+                        f"Recommended preset: {rec}",
+                        [
+                            f"Fastest: {report.get('fastest_workflow', '')}",
+                            f"Markdown report:\n{report.get('markdown_report', test_dir)}",
+                            f"Comparison images saved in:\n{test_dir}",
+                        ],
+                    ),
+                ))
+        except Exception as exc:
+            print(f"[TEST] Failed: {exc}")
+            if not app_state.closing:
+                app_state.window.after(0, lambda: (
+                    app_state.info_message.set("Workflow test error"),
+                    show_error_message(f"Workflow test failed: {exc}"),
+                ))
+        finally:
+            app_state.testing_workflow = False
+
+    Thread(target=worker, name="workflow-test", daemon=True).start()
 
 # GUI widget factories ------------------
 
@@ -4378,14 +5009,21 @@ def save_user_choices_in_json() -> None:
 
     user_preference = {
         "default_app_zoom":             app_state.preferences.app_zoom,
+        "default_workflow":             app_state.preferences.workflow,
         "default_AI_model":             app_state.preferences.ai_model,
+        "default_stage2_model":         app_state.preferences.stage2_model,
         "default_AI_multithreading":    app_state.preferences.ai_multithreading,
         "default_concurrency":          app_state.preferences.concurrency,
         "default_gpu":                  app_state.preferences.gpu,
         "default_keep_frames":          "ON" if app_state.preferences.keep_frames else "OFF",
         "default_deinterlace":          app_state.preferences.deinterlace,
+        "default_pre_clean":            app_state.preferences.pre_clean,
+        "default_preserve_sar_pixels":  "ON" if app_state.preferences.preserve_sar_pixels else "OFF",
+        "default_encode_quality":       app_state.preferences.encode_quality,
+        "default_audio_mode":           app_state.preferences.audio_mode,
+        "default_color_bt709":          "ON" if app_state.preferences.color_bt709 else "OFF",
         "default_target_resolution":    app_state.preferences.target_resolution,
-        "default_target_ratio":        app_state.preferences.target_ratio,
+        "default_target_ratio":         app_state.preferences.target_ratio,
         "default_image_extension":      app_state.preferences.image_extension,
         "default_video_extension":      app_state.preferences.video_extension,
         "default_video_codec":          app_state.preferences.video_codec,
@@ -4409,16 +5047,29 @@ def load_user_preferences() -> UserPreferences:
         except Exception as e:
             print(f"[{app_name}] Preference file is corrupted ({e}), using default coded value")
             return UserPreferences()
+        saved_wf = json_data.get("default_workflow", "Custom")
+        saved_ai = json_data.get("default_AI_model", AI_models_list[0])
+        saved_s2 = json_data.get("default_stage2_model", "OFF")
+        saved_pc = json_data.get("default_pre_clean", pre_clean_list[0])
+        saved_eq = json_data.get("default_encode_quality", "standard")
+        saved_am = json_data.get("default_audio_mode", "copy")
         return UserPreferences(
             app_zoom             = json_data.get("default_app_zoom",             "100%"),
-            ai_model             = json_data.get("default_AI_model",             AI_models_list[0]),
+            workflow             = saved_wf if saved_wf in workflow_preset_list else "Custom",
+            ai_model             = saved_ai if saved_ai in AI_models_list else AI_models_list[0],
+            stage2_model         = saved_s2 if saved_s2 in stage2_models_list else "OFF",
             ai_multithreading    = json_data.get("default_AI_multithreading",    AI_multithreading_list[0]),
             concurrency          = json_data.get("default_concurrency",          concurrency_list[0]) if json_data.get("default_concurrency", concurrency_list[0]) in concurrency_list else concurrency_list[0],
             gpu                  = json_data.get("default_gpu",                  gpus_list[0]),
-            keep_frames          = json_data.get("default_keep_frames",          keep_frames_list[1]) == "ON",
+            keep_frames          = json_data.get("default_keep_frames",          "OFF") == "ON",
             deinterlace          = json_data.get("default_deinterlace",          deinterlace_list[0]) if json_data.get("default_deinterlace", deinterlace_list[0]) in deinterlace_list else deinterlace_list[0],
+            pre_clean            = saved_pc if saved_pc in pre_clean_list else pre_clean_list[0],
+            preserve_sar_pixels  = json_data.get("default_preserve_sar_pixels",  "OFF") == "ON",
+            encode_quality       = saved_eq if saved_eq in encode_quality_list else "standard",
+            audio_mode           = saved_am if saved_am in audio_mode_list else "copy",
+            color_bt709          = json_data.get("default_color_bt709",          "OFF") == "ON",
             target_resolution    = json_data.get("default_target_resolution",    resolution_size_list[0]) if json_data.get("default_target_resolution", resolution_size_list[0]) in resolution_size_list else resolution_size_list[0],
-            target_ratio        = json_data.get("default_target_ratio",        target_ratio_list[0]) if json_data.get("default_target_ratio", target_ratio_list[0]) in target_ratio_list else target_ratio_list[0],
+            target_ratio         = json_data.get("default_target_ratio",         target_ratio_list[0]) if json_data.get("default_target_ratio", target_ratio_list[0]) in target_ratio_list else target_ratio_list[0],
             image_extension      = json_data.get("default_image_extension",      image_extension_list[0]),
             video_extension      = json_data.get("default_video_extension",      video_extension_list[0]),
             video_codec          = json_data.get("default_video_codec",          video_codec_list[0]),
@@ -4476,6 +5127,7 @@ class App():
 
         self.place_app_name()
         self.place_app_zoom_and_links()
+        self.place_workflow_menu()
         self.place_AI_menu()
         self.place_AI_sharpening_menu()
         self.place_AI_multithreading_menu()
@@ -4488,6 +5140,7 @@ class App():
         self.place_output_path_textbox()
 
         self.place_message_label()
+        self.place_test_button()
         self.place_upscale_button()
 
     # Widget placement (place_*) ---------------------------
@@ -4608,10 +5261,45 @@ class App():
         App.place_at(log_button,      COL_ZOOM+0.11, ROW_HEADER)
 
     @staticmethod
+    def place_workflow_menu() -> None:
+
+        def open_info_workflow():
+            option_list = [
+                f"\n {preset.label} [{preset.id}]\n  - {preset.description}"
+                for preset in workflow_engine.WORKFLOW_PRESETS
+            ]
+            open_info_messagebox(
+                "Workflow",
+                "Select a multi-stage restoration preset (or Custom to configure manually)",
+                option_list,
+            )
+
+        row = ROW_WORKFLOW
+        place_option_background(row)
+
+        info_button = App.create_info_button(open_info_workflow, "Workflow")
+        menu_width  = App.menu_width_for_texts(workflow_preset_list, 175, 215)
+        option_menu = App.create_option_menu(
+            App.select_workflow_from_menu,
+            workflow_preset_list,
+            app_state.preferences.workflow,
+            width    = menu_width,
+            variable = app_state.selected_workflow_var,
+        )
+        App.place_single_row(row, option_menu, left_info = info_button)
+
+    @staticmethod
     def place_AI_menu() -> None:
 
         def open_info_AI_model():
             option_list = [
+                "\n"
+                "Anime Restoration Models (Auto-discovered from AI-onnx/)\n"
+                " - 1x: BroadcastToStudiox1, AniSD_DB_SPANx1 (MPEG-2 deblock/deband)\n"
+                " - 2x: AniSD_AC_SPANx2, AniSD_DC_SPANx2, AniSD_SPANx2, AniSD_AC_RPLKSRx2\n"
+                " - 2x: Fallin_CUGAN_Softx2 (smooth cel lines), Ani4Kv2_Compactx2 (HD->4K finisher)\n"
+                " - 4x: RealESRGAN_Anime6Bx4 (RRDB-6B detailed painted backgrounds)\n",
+
                 "\n"
                 "LVAx2"
                 "\n"
@@ -4629,51 +5317,38 @@ class App():
                 "\n",
 
                 "\n"
-                "BSRGANx2 - BSRGANx4"
+                "BSRGANx2 - BSRGANx4 / RealESRGANx4 / MSharpx4 / IRCNN_Mx1 - IRCNN_Lx1"
                 "\n"
-                " - Target: High-quality image upscaling"
-                "\n"
-                " - Tips: can be used to upscale videos but will be slow"
-                "\n",
-
-                "\n"
-                "RealESRGANx4"
-                "\n"
-                " - Target: High-quality image upscaling"
-                "\n"
-                " - Tips: can be used to upscale videos but will be slow"
-                "\n",
-
-                "\n"
-                "MSharpx4"
-                "\n"
-                " - Target: Image upscaling and sharpening"
-                "\n"
-                " - Tips: to use on good quality photos (not too much noise)"
-                "\n",
-
-                "\n"
-                "IRCNN_Mx1 - IRCNN_Lx1"
-                "\n"
-                " - Target: Video/image denoising"
-                "\n"
-                " - Tips: AI sharpening - OFF"
-                "\n",
-
+                " - Drop any additional .onnx file in AI-onnx/ to add it automatically\n",
             ]
 
-            open_info_messagebox("AI model", "Select the AI model based on your content type", option_list)
+            open_info_messagebox("AI model", "Select the Stage 1 AI model (auto-discovered from AI-onnx/)", option_list)
 
         row = ROW_AI_MODEL
         place_option_background(row)
 
         info_button = App.create_info_button(open_info_AI_model, "AI model")
-        option_menu = App.create_option_menu(App.select_AI_from_menu, AI_models_list, app_state.preferences.ai_model)
+        menu_width  = App.menu_width_for_texts(AI_models_list, 175, 215)
+        option_menu = App.create_option_menu(
+            App.select_AI_from_menu,
+            AI_models_list,
+            app_state.preferences.ai_model,
+            width    = menu_width,
+            variable = app_state.selected_ai_model_var,
+        )
 
         App.place_single_row(row, option_menu, left_info = info_button)
 
     @staticmethod
     def place_AI_sharpening_menu() -> None:
+
+        def open_info_stage2():
+            option_list = [
+                " Optional Stage 2 AI model executed in RAM immediately after Stage 1",
+                " No temporary .jpg files are written between stages.",
+                " Example: AniSD_AC_SPANx2 (Stage 1) + Ani4Kv2_Compactx2 (Stage 2) = 4x clean cel upscale.",
+            ]
+            open_info_messagebox("Stage 2", "Chain a second AI model directly in memory", option_list)
 
         def open_info_AI_sharpening():
             option_list = [
@@ -4685,20 +5360,41 @@ class App():
                 "  - [High] Stronger sharpening\n",
 
                 " \n NOTES\n" +
-                "  - Useful when the AI output looks too soft or smooth\n" +
-                "  - Works only on the AI output, so it can't reintroduce source noise/compression artifacts\n",
+                "  - Keep OFF for cel-anime restoration presets to avoid haloing\n",
             ]
 
-            open_info_messagebox("AI sharpening", "Sharpen the AI output to fine-tune detail", option_list)
+            open_info_messagebox("Sharpen", "Sharpen the AI output to fine-tune detail", option_list)
 
         row = ROW_AI_SHARPENING
 
         place_option_background(row)
 
-        info_button = App.create_info_button(open_info_AI_sharpening, "AI sharpening")
-        option_menu = App.create_option_menu(App.select_sharpening_from_menu, sharpening_list, app_state.preferences.sharpening)
+        stage2_info  = App.create_info_button(open_info_stage2, "Stage 2")
+        stage2_width = 132
+        stage2_menu  = App.create_option_menu(
+            App.select_stage2_from_menu,
+            stage2_models_list,
+            app_state.preferences.stage2_model,
+            width    = stage2_width,
+            variable = app_state.selected_stage2_var,
+        )
 
-        App.place_single_row(row, option_menu, left_info = info_button)
+        sharpen_info  = App.create_info_button(open_info_AI_sharpening, "Sharpen")
+        sharpen_width = 82
+        sharpen_menu  = App.create_option_menu(
+            App.select_sharpening_from_menu,
+            sharpening_list,
+            app_state.preferences.sharpening,
+            width    = sharpen_width,
+            variable = app_state.selected_sharpening_var,
+        )
+
+        App.place_row(
+            row,
+            "Stage 2", stage2_menu, stage2_width + 2,
+            "Sharpen", sharpen_menu, sharpen_width + 2,
+            left_info = stage2_info, right_info = sharpen_info,
+        )
 
     @staticmethod
     def place_AI_multithreading_menu() -> None:
@@ -4984,7 +5680,13 @@ class App():
 
         # Keep frames
         frames_info = App.create_info_button(open_info_keep_frames, "Keep frames")
-        frames_menu = App.create_option_menu(App.select_save_frame_from_menu, keep_frames_list, "ON" if app_state.preferences.keep_frames else "OFF", width = little_menu_width)
+        frames_menu = App.create_option_menu(
+            App.select_save_frame_from_menu,
+            keep_frames_list,
+            "ON" if app_state.preferences.keep_frames else "OFF",
+            width    = little_menu_width,
+            variable = app_state.selected_keep_frames_var,
+        )
 
         App.place_row(
             row,
@@ -5019,14 +5721,45 @@ class App():
 
             open_info_messagebox("Deinterlace", "Remove interlacing combing artifacts from DVD, VCD, Blu-ray and TV sources", option_list)
 
+        def open_info_pre_clean():
+            option_list = [
+                " Light FFmpeg pre-clean before frame extraction to soften 1 Mbps MPEG-2 blockiness",
+                "  - [OFF] No pre-cleaning",
+                "  - [MPEG Light] Weak deblock filter (or hqdn3d fallback)",
+                "  - [MPEG Cel] Weak deblock + gentle temporal atadenoise for vintage cel animation",
+            ]
+            open_info_messagebox("Pre-clean", "Reduce MPEG-2 macroblocks and temporal shimmer before AI", option_list)
+
         row = ROW_DEINTERLACE
 
         place_option_background(row)
 
-        info_button = App.create_info_button(open_info_deinterlace, "Deinterlace")
-        option_menu = App.create_option_menu(App.select_deinterlace_from_menu, deinterlace_list, app_state.preferences.deinterlace)
+        deint_info  = App.create_info_button(open_info_deinterlace, "Deinterlace")
+        deint_width = 96
+        deint_menu  = App.create_option_menu(
+            App.select_deinterlace_from_menu,
+            deinterlace_list,
+            app_state.preferences.deinterlace,
+            width    = deint_width,
+            variable = app_state.selected_deinterlace_var,
+        )
 
-        App.place_single_row(row, option_menu, left_info = info_button)
+        pre_info  = App.create_info_button(open_info_pre_clean, "Pre-clean")
+        pre_width = 104
+        pre_menu  = App.create_option_menu(
+            App.select_pre_clean_from_menu,
+            pre_clean_list,
+            app_state.preferences.pre_clean,
+            width    = pre_width,
+            variable = app_state.selected_pre_clean_var,
+        )
+
+        App.place_row(
+            row,
+            "Deinterlace", deint_menu, deint_width + 2,
+            "Pre-clean", pre_menu, pre_width + 2,
+            left_info = deint_info, right_info = pre_info,
+        )
 
     @staticmethod
     def place_target_resolution_menu() -> None:
@@ -5087,8 +5820,8 @@ class App():
         ratio_info  = App.create_info_button(open_info_target_ratio, "Target ratio")
 
         menu_width        = 110
-        target_menu       = App.create_option_menu(App.select_target_resolution_from_menu, resolution_size_list, app_state.preferences.target_resolution, width = menu_width)
-        ratio_menu        = App.create_option_menu(App.select_target_ratio_from_menu, target_ratio_list, app_state.preferences.target_ratio, width = menu_width)
+        target_menu       = App.create_option_menu(App.select_target_resolution_from_menu, resolution_size_list, app_state.preferences.target_resolution, width = menu_width, variable = app_state.selected_target_res_var)
+        ratio_menu        = App.create_option_menu(App.select_target_ratio_from_menu, target_ratio_list, app_state.preferences.target_ratio, width = menu_width, variable = app_state.selected_target_ratio_var)
 
         App.place_row(
             row,
@@ -5139,7 +5872,7 @@ class App():
             master        = App.get_app_window(), 
             textvariable  = App.get_info_message_var(),
             height        = 25,
-            width         = 250,
+            width         = 244,
             font          = bold11,
             bg_color      = background_color,
             fg_color      = UI_ACCENT_COLOR,
@@ -5163,8 +5896,8 @@ class App():
             triangle_dimension, triangle_dimension,
             fill = UI_ACCENT_COLOR
         )
-        App.place_at(triangle_pointer, 0.716, ROW_ACTIONS)
-        App.place_at(message_label, 0.85, ROW_ACTIONS)
+        App.place_at(triangle_pointer, 0.72, ROW_ACTIONS)
+        App.place_at(message_label, 0.854, ROW_ACTIONS)
 
         # Tint the status badge by state (working / completed / stopped / error)
         App._message_label         = message_label
@@ -5222,6 +5955,26 @@ class App():
         run(1)
 
     @staticmethod
+    def place_test_button() -> None:
+        existing = getattr(App, "_test_button", None)
+        if existing is not None:
+            try:
+                if existing.master is App.get_app_window() and existing.winfo_exists():
+                    return
+            except Exception:
+                pass
+        test_button = App.create_active_button(
+            command      = test_workflow_button_command,
+            text         = "TEST",
+            icon         = None,
+            width        = 62,
+            height       = 28,
+            border_color = CARD_BORDER_COLOR,
+        )
+        App.place_at(test_button, 0.546, ROW_ACTIONS)
+        App._test_button = test_button
+
+    @staticmethod
     def place_stop_button() -> None:
         existing = getattr(App, "_action_button", None)
         if existing is not None and existing.winfo_exists():
@@ -5231,11 +5984,11 @@ class App():
             command      = stop_button_command,
             text         = "STOP",
             icon         = stop_icon,
-            width        = 150,
-            height       = 30,
+            width        = 118,
+            height       = 28,
             border_color = "#EC1D1D"
         )
-        App.place_at(stop_button, 0.62, ROW_ACTIONS)
+        App.place_at(stop_button, 0.646, ROW_ACTIONS)
         App._action_button = stop_button
 
     @staticmethod
@@ -5248,10 +6001,10 @@ class App():
             command = upscale_button_command,
             text    = "UPSCALE",
             icon    = upscale_icon,
-            width   = 150,
-            height  = 30
+            width   = 118,
+            height  = 28
         )
-        App.place_at(upscale_button, 0.62, ROW_ACTIONS)
+        App.place_at(upscale_button, 0.646, ROW_ACTIONS)
         App._action_button = upscale_button
 
 
@@ -5263,10 +6016,77 @@ class App():
         apply_app_zoom(float(selected_option.replace("%", "")) / 100)
 
     @staticmethod
+    def select_workflow_from_menu(selected_option: str) -> None:
+        app_state.preferences.workflow = selected_option
+        try:
+            preset = workflow_engine.get_workflow_preset(selected_option)
+        except KeyError:
+            return
+        if preset.id == "custom":
+            app_state.preferences.preserve_sar_pixels = False
+            app_state.preferences.encode_quality = "standard"
+            app_state.preferences.audio_mode = "copy"
+            app_state.preferences.color_bt709 = False
+            update_output_scale_for_target_resolution()
+            update_file_widget(1, 2, 3)
+            return
+
+        stages = workflow_engine.resolve_preset_stages(preset, DISCOVERED_MODELS)
+        first_model = stages[0] if stages else app_state.preferences.ai_model
+        second_model = stages[1] if len(stages) == 2 else "OFF"
+
+        app_state.preferences.ai_model = first_model
+        app_state.preferences.stage2_model = second_model
+        app_state.preferences.pre_clean = preset.pre_clean
+        app_state.preferences.deinterlace = preset.deinterlace
+        app_state.preferences.target_resolution = preset.target_resolution
+        app_state.preferences.target_ratio = preset.target_ratio
+        app_state.preferences.sharpening = preset.sharpening
+        app_state.preferences.preserve_sar_pixels = preset.preserve_sar_pixels
+        app_state.preferences.encode_quality = preset.encode_quality
+        app_state.preferences.audio_mode = preset.audio_mode
+        app_state.preferences.color_bt709 = preset.color_bt709
+        app_state.preferences.keep_frames = preset.keep_frames
+        app_state.preferences.input_resize_factor = str(preset.input_scale_percent)
+
+        if app_state.selected_ai_model_var is not None: app_state.selected_ai_model_var.set(first_model)
+        if app_state.selected_stage2_var is not None: app_state.selected_stage2_var.set(second_model)
+        if app_state.selected_pre_clean_var is not None: app_state.selected_pre_clean_var.set(preset.pre_clean)
+        if app_state.selected_deinterlace_var is not None: app_state.selected_deinterlace_var.set(preset.deinterlace)
+        if app_state.selected_target_res_var is not None: app_state.selected_target_res_var.set(preset.target_resolution)
+        if app_state.selected_target_ratio_var is not None: app_state.selected_target_ratio_var.set(preset.target_ratio)
+        if app_state.selected_sharpening_var is not None: app_state.selected_sharpening_var.set(preset.sharpening)
+        if app_state.selected_keep_frames_var is not None: app_state.selected_keep_frames_var.set("ON" if preset.keep_frames else "OFF")
+        if app_state.selected_input_resize_factor is not None:
+            app_state.selected_input_resize_factor.set(str(preset.input_scale_percent))
+        update_output_scale_for_target_resolution()
+        update_file_widget(1, 2, 3)
+
+    @staticmethod
     def select_AI_from_menu(selected_option: str) -> None:
+        if selected_option == MENU_LIST_SEPARATOR[0]:
+            return
+        app_state.preferences.workflow = "Custom"
+        if app_state.selected_workflow_var is not None:
+            app_state.selected_workflow_var.set("Custom")
         app_state.preferences.ai_model = selected_option
         update_output_scale_for_target_resolution()
         update_file_widget(1, 2, 3)
+
+    @staticmethod
+    def select_stage2_from_menu(selected_option: str) -> None:
+        if selected_option == MENU_LIST_SEPARATOR[0]:
+            return
+        app_state.preferences.workflow = "Custom"
+        if app_state.selected_workflow_var is not None:
+            app_state.selected_workflow_var.set("Custom")
+        app_state.preferences.stage2_model = selected_option
+        update_output_scale_for_target_resolution()
+        update_file_widget(1, 2, 3)
+
+    @staticmethod
+    def select_pre_clean_from_menu(selected_option: str) -> None:
+        app_state.preferences.pre_clean = selected_option
 
     @staticmethod
     def select_AI_multithreading_from_menu(selected_option: str) -> None:
@@ -5327,7 +6147,7 @@ class App():
             master   = App.get_app_window(),
             bg_color = background_color,
             fg_color = CARD_BACKGROUND_COLOR,
-            height   = 46,
+            height   = 40,
             corner_radius = 12,
             border_width  = 1,
             border_color  = CARD_BORDER_COLOR
@@ -5622,6 +6442,21 @@ class App():
 if __name__ == "__main__":
     multiprocessing_freeze_support()
 
+    # Headless CLI dispatch for Linux GPU VPS / AI agent orchestration.
+    _cli_commands = {"--cli", "probe", "test", "run", "list-workflows", "list-models", "download-models"}
+    if len(sys.argv) > 1 and sys.argv[1] in _cli_commands:
+        import qs_cli
+        _cli_argv = sys.argv[2:] if sys.argv[1] == "--cli" else sys.argv[1:]
+        raise SystemExit(qs_cli.main(_cli_argv))
+
+    if not GUI_AVAILABLE:
+        raise SystemExit(
+            "tkinter/customtkinter is not installed. Run in headless CLI mode instead:\n"
+            "  python QualityScaler.py probe <video> --json\n"
+            "  python QualityScaler.py test <video> --output <dir> --json\n"
+            "  python QualityScaler.py run <video> --output <dir> --workflow cel_anime_4k"
+        )
+
     # Linux defaults to fork, which would hand the CUDA-enabled workers a copy of
     # the GUI process. Spawn gives every worker a clean interpreter instead.
     if sys.platform != "win32":
@@ -5652,6 +6487,15 @@ if __name__ == "__main__":
     app_state.selected_output_resize_factor = StringVar()
     app_state.selected_VRAM_limiter        = StringVar()
     app_state.selected_video_codec         = StringVar()
+    app_state.selected_workflow_var        = StringVar(value=preferences.workflow)
+    app_state.selected_ai_model_var        = StringVar(value=preferences.ai_model)
+    app_state.selected_stage2_var          = StringVar(value=preferences.stage2_model)
+    app_state.selected_sharpening_var      = StringVar(value=preferences.sharpening)
+    app_state.selected_deinterlace_var     = StringVar(value=preferences.deinterlace)
+    app_state.selected_pre_clean_var       = StringVar(value=preferences.pre_clean)
+    app_state.selected_target_res_var      = StringVar(value=preferences.target_resolution)
+    app_state.selected_target_ratio_var    = StringVar(value=preferences.target_ratio)
+    app_state.selected_keep_frames_var     = StringVar(value="ON" if preferences.keep_frames else "OFF")
     app_state.process_status_q             = process_status_q
     app_state.process_log_q                = process_log_q
     app_state.video_frames_and_info_q      = video_frames_and_info_q

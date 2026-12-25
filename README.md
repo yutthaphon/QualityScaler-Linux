@@ -55,7 +55,14 @@ The port changes platform plumbing only - the AI engine, the upscale pipeline an
 upstream ones. See [Linux specifics](#-linux-specifics) for the exact list.
 
 ## ✨ Features
-- Elegant and easy to use GUI
+- Elegant and easy to use GUI + **headless CLI (`qs_cli.py`)** for Linux GPU VPS & AI-agent orchestration
+- **Multi-stage in-memory AI chains** (2–4 stages directly in RAM/VRAM with zero intermediate `.jpg` writes)
+- **Built-in Workflow Presets** for vintage cel anime, fast DVD batches, Real-CUGAN clean line art, RRDB-6B painted backgrounds, HD anime, and live-action DVDs
+- **18 bundled ONNX models** (9 original + 9 specialized anime restoration models) with **auto-discovery** of any `.onnx` dropped into `AI-onnx/`
+- **Auto FP16/FP32 I/O**, proper **BGR ↔ RGB** channel handling, and **mod-16 reflect padding** for U-Net / RealPLKSR / PixelUnshuffle models
+- **Automated `probe` & `test` benchmark suite** (IVTC vs Bwdif recommendation, dual-mono Thai/JP detection, objective metrics, 1:1 crop comparison PNG grids, JSON/MD reports)
+- **Chunked 4K video encoding** (`1500` frames/chunk when `Keep frames = OFF`) to prevent disk exhaustion on multi-episode 4K jobs while keeping STOP & RESUME
+- **Non-destructive SAR preservation** (e.g. `352×240` 4:3 → `352×264` instead of shrinking to `320×240`), **Lanczos**, **BT.601 → BT.709**, **10-bit HEVC CRF/CQ**, and **AAC / Dual-Mono** audio modes
 - Image and video upscale
 - Multiple GPUs support
 - Compatible images - jpg, png, tif, bmp, webp, heic
@@ -65,6 +72,45 @@ upstream ones. See [Linux specifics](#-linux-specifics) for the exact list.
 - Interpolation between the original file and the upscaled file
 - Video upscaling STOP & RESUME
 - 🔒 Privacy focused - no internet connection required, everything runs on your PC
+
+## 🧪 Multi-Stage Workflows & GPU VPS Headless CLI
+
+QualityScaler now includes 7 built-in Workflow Presets (usable from the GUI **Workflow** dropdown or headlessly via `qs_cli.py` / `QualityScaler.py <command>`):
+
+| Preset ID | GUI Label | Stage Chain | Scale | Target Use Case |
+|---|---|---|---:|---|
+| `cel_anime_4k` | `Cel Anime DVD -> 4K` | `AniSD_DB_SPANx1` → `AniSD_AC_RPLKSRx2` → `AniSD_SPANx2` → `Ani4Kv2_Compactx2` | 8× | Vintage cel anime DVD/VCD (preserves watercolor backgrounds & line texture) |
+| `anime_dvd_fast_4k` | `Anime DVD Fast -> 4K` | `AniSD_AC_SPANx2` → `AniSD_SPANx2` → `Ani4Kv2_Compactx2` | 8× | High-throughput SPAN/Compact batching for many SD episodes |
+| `anime_cugan_clean_4k` | `Anime CUGAN -> 4K` | `Fallin_CUGAN_Softx2` → `RealESR_Ax4` | 8× | Smooth denoised modern line-art look |
+| `anime_6b_4k` | `Anime 6B Detail -> 4K` | `BroadcastToStudiox1` → `RealESRGAN_Anime6Bx4` → `Ani4Kv2_Compactx2` | 8× | Rich painted background detail (RRDB-6B) |
+| `hd_anime_4k` | `HD Anime -> 4K` | `Ani4Kv2_Compactx2` | 2× | 720p/1080p anime to 4K |
+| `live_dvd_4k` | `Old Live DVD -> 4K` | `IRCNN_Mx1` → `BSRGANx4` → `LVAx2` | 8× | Classic live-action DVD/VCD |
+| `custom` | `Custom` | Manual Stage 1 (+ optional Stage 2) | — | Full manual control |
+
+### Headless CLI (No X11 / Display Required)
+
+```bash
+# 1. Inspect installed models & presets
+python qs_cli.py list-models --json
+python qs_cli.py list-workflows --json
+
+# (Optional on fresh VPS) download & verify specialized anime ONNX models
+python qs_cli.py download-models --verify
+
+# 2. Deep-probe an episode (SAR/DAR, IVTC vs Bwdif telecine check, dual-mono L/R audio check)
+python qs_cli.py probe episode01.mkv --json
+
+# 3. Benchmark candidate workflows on short clips & 1:1 crop comparison grids
+python qs_cli.py test episode01.mkv --output ./wf_test \
+  --workflows cel_anime_4k,anime_dvd_fast_4k,anime_cugan_clean_4k,anime_6b_4k \
+  --start auto --duration 3.0 --json
+
+# 4. Run full batch restoration with chosen preset (chunked disk-safe 4K 10-bit BT.709 + AAC)
+python qs_cli.py run ./episodes --output ./out_4k \
+  --workflow cel_anime_4k --codec hevc_nvenc --quality hq_10bit --audio aac_192k
+```
+
+`test` writes `test_report.json`, `test_report.md`, `comparison_zoom_01..03.png` (true 1:1 pixel crops centered on the richest detail region), `comparison_overview_01..03.png`, and `sample_<workflow_id>.mkv` clips so a user or AI agent can inspect both metrics and visual output before committing to a full episode batch.
 
 ## 🎬 How to use QualityScaler?
 [movie_max_vp9.webm](https://github.com/user-attachments/assets/4a1984be-c8c8-464b-a3d1-43445635b165)

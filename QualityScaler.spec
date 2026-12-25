@@ -13,7 +13,7 @@ datas += collect_data_files('customtkinter')
 
 # PIL loads its Tk bridge lazily through a string import, so the frozen build
 # has to be told about it explicitly (Pillow + PyInstaller, both platforms).
-hiddenimports = ['PIL._tkinter_finder']
+hiddenimports = ['PIL._tkinter_finder', 'quality_scaler_workflows', 'qs_cli']
 
 icon = ['Assets/logo.ico'] if sys.platform == 'win32' else []
 
